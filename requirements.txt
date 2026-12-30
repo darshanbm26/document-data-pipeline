@@ -1,0 +1,27 @@
+# Data processing and generation
+pandas
+numpy
+Faker
+pyarrow
+
+# Database connectivity
+mysql-connector-python
+SQLAlchemy
+
+# REST API development
+fastapi
+uvicorn
+pydantic
+
+# API ingestion
+requests
+
+# Environment configuration
+python-dotenv
+
+# Testing
+pytest
+httpx
+
+# Code quality
+ruff

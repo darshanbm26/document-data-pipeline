@@ -38,3 +38,6 @@ logs/
 # Operating system
 .DS_Store
 Thumbs.db
+
+# Local VS Code workspace settings
+.vscode/
