@@ -9,6 +9,13 @@ No versions have been released yet.
 
 ### Added
 
+- `.env.example` documenting the local MySQL and RMS API settings with safe example
+  values and a blank password (T1.4).
+- `config/settings.py` to load settings from the OS environment and an optional
+  project-local `.env` (OS values take precedence). It applies non-secret defaults,
+  validates the required password, port range and API URL, keeps the password out of
+  object representations and errors, and validates from the command line with
+  `python -m config.settings` (T1.4).
 - `CHANGELOG.md` to record notable repository changes (T1.3).
 - MIT `LICENSE` (T1.3).
 - `CLAUDE.md` with development rules for Claude Code sessions: scope, environment,
@@ -31,3 +38,5 @@ No versions have been released yet.
 - Rewrote `README.md` as public project documentation: business problem, source
   systems, target architecture, technology stack, medallion layers, data quality
   approach, repository structure, setup, planned first demo and roadmap (T1.3).
+- Added local configuration and validation instructions to `README.md`, updated the
+  repository structure and marked T1.3 complete (T1.4).

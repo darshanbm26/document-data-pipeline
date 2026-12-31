@@ -198,8 +198,12 @@ exceptions**:
 
 ```text
 document-data-pipeline/
+├── config/
+│   ├── __init__.py
+│   └── settings.py            # Non-secret defaults, environment parsing and validation
 ├── docs/
 │   └── ARCHITECTURE.md        # Design v2 project specification
+├── .env.example               # Secret-free configuration template
 ├── .gitignore                 # Excludes .venv, credentials, generated data, local settings
 ├── CHANGELOG.md               # Notable repository changes
 ├── CLAUDE.md                  # Development instructions for Claude Code sessions
@@ -220,7 +224,6 @@ These directories don't exist yet. Each will be created with its first useful fi
 | `data_generator/` | Profiles, linked generators, injected faults and expected answers |
 | `api/` | FastAPI service and response models |
 | `ingestion/` | MySQL, API, CSV and JSON readers and the manifest writer |
-| `config/` | Non-secret defaults and environment parsing |
 | `notebooks/` | Numbered Databricks Python notebook sources |
 | `sql/` | Reporting and reconciliation queries |
 | `tests/` | Local unit tests and small synthetic fixtures |
@@ -229,7 +232,8 @@ These directories don't exist yet. Each will be created with its first useful fi
 
 ## Getting Started
 
-These steps set up the current repository: the Python environment and dependencies.
+These steps set up the current repository: the Python environment, dependencies and
+local configuration.
 
 ### Prerequisites
 
@@ -263,9 +267,44 @@ pip check
 pip freeze | diff - requirements-lock.txt && echo "Environment matches lock file"
 ```
 
+### Local configuration
+
+Settings are read from environment variables, with an optional private `.env` file in
+the project root. [`.env.example`](.env.example) documents every variable using safe
+example values and a blank password. It is the template to copy, and it is the only
+environment file tracked by Git.
+
+| Variable | Purpose | Default | Required |
+|---|---|---|---|
+| `MYSQL_HOST` | DMS MySQL host | `127.0.0.1` | No |
+| `MYSQL_PORT` | DMS MySQL port (1–65535) | `3306` | No |
+| `MYSQL_DATABASE` | DMS database name | `document_management_db` | No |
+| `MYSQL_USER` | MySQL development user | `pipeline_user` | No |
+| `MYSQL_PASSWORD` | MySQL password | none | Yes, for database access |
+| `RECORDS_API_URL` | Base URL of the local RMS mock API | `http://127.0.0.1:8000` | No |
+
+Create the private `.env` without overwriting an existing one, and restrict its permissions:
+
+```bash
+[ -e .env ] || cp .env.example .env
+chmod 600 .env
+```
+
+Open `.env` in an editor and set `MYSQL_PASSWORD`. Don't use `echo` or pass the password
+as a command argument, because that leaves it in shell history. Variables already set in
+the operating system environment take precedence over values in `.env`.
+
+Validate the configuration from the project root. No database or network connection is made:
+
+```bash
+python -m config.settings
+```
+
+The command prints the resolved settings with the password masked, or exits with status 1
+and names the missing or invalid key. `.env` is ignored by Git and must never be committed.
+
 Instructions for database setup, data generation, source extraction and Databricks
-will be added as each part is built. Credentials will come from an ignored `.env` file,
-and a secret-free `.env.example` is planned.
+will be added as each part is built.
 
 ## First Working Demonstration
 
@@ -309,8 +348,8 @@ Expected results:
 | Phase 0 | Smoke test: Databricks PySpark and Delta Lake | Completed |
 | T1.1 | Architecture documentation | Completed |
 | T1.2 | Claude Code development instructions (`CLAUDE.md`) | Completed |
-| T1.3 | README, changelog, MIT license and directory map | Current |
-| T1.4 | Secret-free `.env.example` and configuration validation | Planned |
+| T1.3 | README, changelog, MIT license and directory map | Completed |
+| T1.4 | Secret-free `.env.example` and configuration validation | Current |
 | T1.5 | Local pytest and Ruff checks | Planned |
 | T1.6 | GitHub Actions for pull request checks | Planned |
 | T2–T3 | MySQL DDL and deterministic synthetic data generator | Planned |
