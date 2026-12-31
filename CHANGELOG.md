@@ -9,6 +9,16 @@ No versions have been released yet.
 
 ### Added
 
+- `pyproject.toml` with pytest configuration (test discovery in `tests/`, imports from
+  the repository root, strict config, marker and xfail checks) and Ruff configuration
+  (Python 3.12, line length 88, rule sets E, W, F, I, B and UP, double-quote formatting).
+  Dependencies remain in the requirements files (T1.5).
+- `tests/unit/test_settings.py` with unit tests for `config/settings.py`: defaults,
+  required password, port validation, blank values, records API URL validation, dotenv
+  loading and precedence, path resolution and secret masking. All values are synthetic,
+  and no database, network or real `.env` is needed (T1.5).
+- Regression tests for `RECORDS_API_URL` hostname, port, IPv6 and malformed-URL cases,
+  including checks that error messages never echo the URL (T1.5).
 - `.env.example` documenting the local MySQL and RMS API settings with safe example
   values and a blank password (T1.4).
 - `config/settings.py` to load settings from the OS environment and an optional
@@ -40,3 +50,15 @@ No versions have been released yet.
   approach, repository structure, setup, planned first demo and roadmap (T1.3).
 - Added local configuration and validation instructions to `README.md`, updated the
   repository structure and marked T1.3 complete (T1.4).
+- Wrapped two long lines in `config/settings.py` to meet the 88-character limit. Behavior
+  is unchanged (T1.5).
+- Added a testing and code quality section to `README.md`, updated the technology stack,
+  repository structure and roadmap, and marked T1.4 complete (T1.5).
+
+### Fixed
+
+- `RECORDS_API_URL` validation now requires a hostname and rejects explicit ports that
+  are non-numeric, empty, zero, negative or above 65535, as well as malformed URLs.
+  Previously only the network-location part was checked, so `http://:8000` and
+  `http://127.0.0.1:99999` were accepted. Error messages no longer include the URL,
+  because it could embed credentials (T1.5).

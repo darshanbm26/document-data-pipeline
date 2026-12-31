@@ -103,7 +103,8 @@ def _get_port(environ: Mapping[str, str], key: str, default: int) -> int:
         ) from None
     if not MIN_PORT <= port <= MAX_PORT:
         raise ConfigurationError(
-            f"Configuration value {key} must be between {MIN_PORT} and {MAX_PORT}, got {port}"
+            f"Configuration value {key} must be between {MIN_PORT} and {MAX_PORT}, "
+            f"got {port}"
         )
     return port
 
@@ -137,15 +138,33 @@ def get_mysql_settings(environ: Mapping[str, str] | None = None) -> MySQLSetting
 
 
 def get_records_api_url(environ: Mapping[str, str] | None = None) -> str:
-    """Return the validated base URL of the RMS records API, without a trailing slash."""
+    """Return the validated RMS records API base URL, without a trailing slash."""
     if environ is None:
         environ = read_environment()
     url = _get_text(environ, "RECORDS_API_URL", DEFAULT_RECORDS_API_URL)
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    # Error messages omit the URL itself because it could embed credentials.
+    try:
+        parsed = urlparse(url)
+    except ValueError:
         raise ConfigurationError(
-            f"Configuration value RECORDS_API_URL must be an http(s) URL, got {url!r}"
+            "Configuration value RECORDS_API_URL is not a valid URL"
+        ) from None
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ConfigurationError(
+            "Configuration value RECORDS_API_URL must be an http(s) URL with a hostname"
         )
+    port_error = ConfigurationError(
+        "Configuration value RECORDS_API_URL must use a port between "
+        f"{MIN_PORT} and {MAX_PORT}"
+    )
+    try:
+        # Raises ValueError for non-numeric, negative or above-65535 ports.
+        port = parsed.port
+    except ValueError:
+        raise port_error from None
+    # urlparse accepts port 0 and reads an empty port ("host:") as no port.
+    if port == 0 or (port is None and parsed.netloc.endswith(":")):
+        raise port_error
     return url.rstrip("/")
 
 

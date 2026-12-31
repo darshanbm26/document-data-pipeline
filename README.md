@@ -132,8 +132,9 @@ checksums are verified against the manifest after transfer.
 | PySpark | Distributed processing of Bronze, Silver and Gold | Databricks | Smoke-tested |
 | Databricks | Cloud compute, volumes and managed tables | Databricks | Smoke-tested |
 | Delta Lake | Bronze, Silver, Gold and audit tables | Databricks | Smoke-tested |
-| Pytest, HTTPX | Automated tests, including API tests | Local WSL | Installed, no tests yet |
-| Ruff | Linting and format checks | Local WSL | Installed, not yet configured |
+| Pytest | Automated unit tests | Local WSL | Configured, configuration tests in place |
+| HTTPX | API tests through FastAPI's test client | Local WSL | Installed |
+| Ruff | Linting and format checks | Local WSL | Configured in `pyproject.toml` |
 | Git and GitHub | Version control, feature branches and pull requests | Local WSL and GitHub | In use |
 | GitHub Actions | Pull request test and lint automation | GitHub | Planned |
 
@@ -203,11 +204,15 @@ document-data-pipeline/
 │   └── settings.py            # Non-secret defaults, environment parsing and validation
 ├── docs/
 │   └── ARCHITECTURE.md        # Design v2 project specification
+├── tests/
+│   └── unit/
+│       └── test_settings.py   # Unit tests for config/settings.py
 ├── .env.example               # Secret-free configuration template
 ├── .gitignore                 # Excludes .venv, credentials, generated data, local settings
 ├── CHANGELOG.md               # Notable repository changes
 ├── CLAUDE.md                  # Development instructions for Claude Code sessions
 ├── LICENSE                    # MIT License
+├── pyproject.toml             # pytest and Ruff configuration (not dependencies)
 ├── README.md                  # Project overview (this file)
 ├── requirements.txt           # Direct Python dependencies
 └── requirements-lock.txt      # Pinned dependency versions for reproducible setup
@@ -215,7 +220,7 @@ document-data-pipeline/
 
 ### Planned
 
-These directories don't exist yet. Each will be created with its first useful file.
+Planned paths and contents. Each new directory will be created with its first useful file.
 
 | Path | Planned contents |
 |---|---|
@@ -226,7 +231,7 @@ These directories don't exist yet. Each will be created with its first useful fi
 | `ingestion/` | MySQL, API, CSV and JSON readers and the manifest writer |
 | `notebooks/` | Numbered Databricks Python notebook sources |
 | `sql/` | Reporting and reconciliation queries |
-| `tests/` | Local unit tests and small synthetic fixtures |
+| `tests/` | More unit tests and small synthetic fixtures as components are built |
 | `.github/workflows/` | Local test and lint automation |
 | `data/generated/`, `data/extracted/` | Generated fixtures and batch exports (ignored by Git) |
 
@@ -306,6 +311,30 @@ and names the missing or invalid key. `.env` is ignored by Git and must never be
 Instructions for database setup, data generation, source extraction and Databricks
 will be added as each part is built.
 
+## Testing and Code Quality
+
+- **pytest** runs the automated tests in `tests/`.
+- **Ruff** lints Python code (errors, unused imports, import order, likely bugs and
+  outdated syntax) and enforces consistent formatting.
+
+Both are configured in `pyproject.toml`. Run them from the project root with the virtual
+environment active:
+
+```bash
+python -m pytest              # run all tests
+python -m pytest -v           # run all tests, listing each one
+python -m ruff check .        # lint (read-only)
+python -m ruff format --check .   # verify formatting (read-only)
+python -m ruff format .       # reformat Python files (modifies files)
+```
+
+`ruff format --check` only reports files that need formatting. `ruff format .` rewrites
+them, so run it on purpose and review the diff afterwards.
+
+The unit tests use only synthetic values. They need no MySQL database, Databricks
+workspace, network access, real `.env` file or real credentials, and they guard against
+reading a local `.env` by accident.
+
 ## First Working Demonstration
 
 **Planned acceptance criteria. The demo has not been run yet.**
@@ -349,8 +378,8 @@ Expected results:
 | T1.1 | Architecture documentation | Completed |
 | T1.2 | Claude Code development instructions (`CLAUDE.md`) | Completed |
 | T1.3 | README, changelog, MIT license and directory map | Completed |
-| T1.4 | Secret-free `.env.example` and configuration validation | Current |
-| T1.5 | Local pytest and Ruff checks | Planned |
+| T1.4 | Secret-free `.env.example` and configuration validation | Completed |
+| T1.5 | Local pytest and Ruff checks | Current |
 | T1.6 | GitHub Actions for pull request checks | Planned |
 | T2–T3 | MySQL DDL and deterministic synthetic data generator | Planned |
 | T4–T6 | Mock RMS API, extraction with manifests and Bronze loads | Planned |
