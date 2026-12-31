@@ -1,0 +1,34 @@
+# Tool configuration only. Dependencies stay in requirements.txt and
+# requirements-lock.txt.
+
+[tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = ["tests"]
+# Make top-level packages such as config importable from the repository root.
+pythonpath = ["."]
+# -ra: summarize every non-passing outcome (skips, xfails, failures) at the end.
+addopts = ["-ra"]
+strict_config = true
+strict_markers = true
+strict_xfail = true
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+# .venv, .git and caches are excluded by default. Generated datasets are never linted.
+extend-exclude = ["data"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # Pyflakes: unused imports, undefined names
+    "I",   # isort: import ordering
+    "B",   # flake8-bugbear: likely bugs and design problems
+    "UP",  # pyupgrade: modern Python 3.12 syntax
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
