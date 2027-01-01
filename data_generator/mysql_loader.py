@@ -8,8 +8,16 @@ Run only on purpose, after generation::
 Safety rules:
 
 * Connection settings come from config.settings (environment or ``.env``).
-  The host must be a loopback address and the database
-  ``document_management_db``. Credentials are never printed.
+  The host must be a loopback address and the database one of the allowlisted
+  local databases in ``ALLOWED_DATABASES``, each with the profiles it may hold:
+
+  - ``document_management_db`` (default): any profile.
+  - ``document_management_small_db``: the small profile only. It lets the
+    six-dataset small fixture live beside the demo rows without touching
+    them. Select it with ``MYSQL_DATABASE=document_management_small_db``.
+
+  After connecting, ``SELECT DATABASE()`` must name the same database.
+  Credentials are never printed.
 * The fixture's files must match the SHA-256 checksums in its
   ``generation_summary.json``, and the summary must name the requested
   profile. That prevents loading edited files or mixing profiles.
@@ -40,6 +48,7 @@ from typing import Any
 
 from config.settings import (
     DEFAULT_MYSQL_DATABASE,
+    SMALL_PROFILE_MYSQL_DATABASE,
     ConfigurationError,
     MySQLSettings,
     get_mysql_settings,
@@ -57,6 +66,13 @@ from data_generator.writer import (
 
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 EXPECTED_DATABASE = DEFAULT_MYSQL_DATABASE
+SMALL_PROFILE_DATABASE = SMALL_PROFILE_MYSQL_DATABASE
+# The only databases the loader writes to, and the profiles each may hold.
+# No other name is ever accepted, so MYSQL_DATABASE cannot point elsewhere.
+ALLOWED_DATABASES: dict[str, frozenset[str]] = {
+    EXPECTED_DATABASE: frozenset({"demo", "small", "scale"}),
+    SMALL_PROFILE_DATABASE: frozenset({"small"}),
+}
 LOADABLE_VARIANTS = (CLEAN_DIR, FAULTY_DIR)
 DEFAULT_BATCH_SIZE = 1000
 MAX_CONFLICT_SAMPLES = 10
@@ -136,11 +152,19 @@ class LoadReport:
         return lines
 
 
-def check_safe_settings(settings: MySQLSettings) -> None:
+def check_safe_settings(settings: MySQLSettings, profile: str) -> None:
+    """Refuse a remote host, an unlisted database or a profile it may not hold."""
     if settings.host not in LOCAL_HOSTS:
         raise LoadRefusedError("MYSQL_HOST must be a local loopback address")
-    if settings.database != EXPECTED_DATABASE:
-        raise LoadRefusedError(f"MYSQL_DATABASE must be {EXPECTED_DATABASE!r}")
+    allowed_profiles = ALLOWED_DATABASES.get(settings.database)
+    if allowed_profiles is None:
+        names = " or ".join(repr(name) for name in ALLOWED_DATABASES)
+        raise LoadRefusedError(f"MYSQL_DATABASE must be {names}")
+    if profile not in allowed_profiles:
+        raise LoadRefusedError(
+            f"Database {settings.database!r} accepts only the "
+            f"{', '.join(sorted(allowed_profiles))} profile, not {profile!r}"
+        )
 
 
 def verify_fixture(profile_dir: Path, profile: str, variant: str) -> dict[str, Path]:
@@ -263,7 +287,7 @@ def load_fixture(
     """Load one verified fixture in a single transaction. See module docstring."""
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
-    check_safe_settings(settings)
+    check_safe_settings(settings, profile)
     paths = verify_fixture(profile_dir, profile, variant)
     report = LoadReport(profile, variant, dry_run)
 
@@ -284,7 +308,8 @@ def load_fixture(
         try:
             cursor.execute("SELECT DATABASE()")
             (database,) = cursor.fetchone()
-            if _normalize(database) != EXPECTED_DATABASE:
+            # The server must confirm the database that was allowlisted above.
+            if _normalize(database) != settings.database:
                 raise LoadRefusedError("Connected to an unexpected database")
             connection.start_transaction()
             for spec in TABLES:

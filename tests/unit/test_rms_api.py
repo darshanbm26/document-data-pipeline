@@ -109,7 +109,47 @@ def ids(response_json: dict[str, Any]) -> list[str]:
 def test_health_is_ok_when_fixture_loaded(client: TestClient) -> None:
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    # This test fixture has no profile or variant, so both are reported as null.
+    assert response.json() == {"status": "ok", "profile": None, "variant": None}
+
+
+@pytest.mark.parametrize(
+    ("profile", "variant"), [("small", "clean"), ("scale", "faulty")]
+)
+def test_health_reports_the_fixture_identity(
+    tmp_path: Path, records: list[dict[str, Any]], profile: str, variant: str
+) -> None:
+    path = write_fixture(tmp_path / "records.jsonl", records)
+    fixture = RmsFixture(f"{profile}/{variant}", path, profile, variant)
+    with TestClient(create_app(fixture)) as client:
+        response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "profile": profile, "variant": variant}
+
+
+def test_unavailable_health_still_reports_identity_without_paths(
+    tmp_path: Path,
+) -> None:
+    fixture = RmsFixture("small/faulty", tmp_path / "absent.jsonl", "small", "faulty")
+    with TestClient(create_app(fixture)) as client:
+        response = client.get("/health")
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "unavailable",
+        "detail": "The RMS records fixture is not available",
+        "profile": "small",
+        "variant": "faulty",
+    }
+    assert str(tmp_path) not in response.text
+
+
+def test_openapi_documents_the_health_identity(client: TestClient) -> None:
+    schema = client.get("/openapi.json").json()["components"]["schemas"]
+    assert set(schema["HealthResponse"]["properties"]) == {
+        "status",
+        "profile",
+        "variant",
+    }
 
 
 def test_missing_fixture_reports_unavailable_without_leaking_paths(

@@ -35,6 +35,9 @@ ENV_FILE: Path = PROJECT_ROOT / ".env"
 DEFAULT_MYSQL_HOST = "127.0.0.1"
 DEFAULT_MYSQL_PORT = 3306
 DEFAULT_MYSQL_DATABASE = "document_management_db"
+# The second explicitly approved local database. It holds only the small
+# profile, so the demo rows in DEFAULT_MYSQL_DATABASE are never touched.
+SMALL_PROFILE_MYSQL_DATABASE = "document_management_small_db"
 DEFAULT_MYSQL_USER = "pipeline_user"
 DEFAULT_RECORDS_API_URL = "http://127.0.0.1:8000"
 
