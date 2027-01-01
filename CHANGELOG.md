@@ -9,6 +9,36 @@ No versions have been released yet.
 
 ### Added
 
+- `api/` mock Records Management System (RMS) built with FastAPI (T4). It has three
+  business endpoints:
+  - `GET /health`: 200 `{"status": "ok"}`, or 503 when the fixture is unavailable.
+  - `GET /api/records`: `page` (from 1), `limit` (1 to 1000, default 100), inclusive
+    `updated_from` and exclusive `updated_before` UTC filters, and a response of
+    `items`, `page`, `limit`, `total` and `next_page`.
+  - `GET /api/records/{document_id}`: 404 for an unknown document, 409 when the source
+    holds two records for one document.
+
+  Plus `/docs`, `/redoc` and `/openapi.json`. The fixture is loaded once at startup into
+  an immutable snapshot, sorted by `last_updated` and then `record_id`, and filtered
+  with binary search. Records are served as their original JSON text, so intentional
+  faults such as the `2027-02-30` retention date reach downstream checks unchanged. A
+  structurally unusable fixture returns 503 with a sanitized message. Invalid or unknown
+  query parameters, naive or non-UTC timestamps and reversed ranges return 422 without
+  echoing input.
+- Fixture selection through allowlisted `RMS_PROFILE` (`small`, `scale`), `RMS_VARIANT`
+  (`clean`, `faulty`) and `RMS_DATA_DIR`; the `demo` profile is refused. The
+  `python -m api` entry point always binds Uvicorn to `127.0.0.1` (port 8000 by default,
+  `--port` to change it) (T4).
+- 99 unit tests using FastAPI `TestClient` and temporary fixtures (T4):
+  - health and fixture errors
+  - every pagination case, filters and invalid input
+  - ordering of equal timestamps
+  - lookups, preserved source values and snapshot immutability
+  - OpenAPI and documentation pages
+  - fixture selection and the entry point
+
+  No generated data, server, MySQL or network is needed.
+
 - `data_generator/` deterministic synthetic data generator (T3) with `demo`, `small` and
   `scale` profiles (exact volumes from architecture sections 3 and 9), seed 42 and
   reference date 2026-12-30 by default. It generates departments, employees (seeded Faker
@@ -118,6 +148,21 @@ No versions have been released yet.
 
 ### Changed
 
+- Recorded the owner's live Uvicorn verification of the RMS API in `README.md` and
+  `docs/runbook.md` sections 3.8 and 3.9:
+  - small clean: health 200; docs pages reachable; 1,000 unique records over 10 stable
+    pages ending with `next_page: null`; lookup 200, invalid page 422, unknown
+    document 404; 298 records for calendar year 2025.
+  - small faulty: `2027-02-30` preserved for DOC000007; DOC000010 404; orphan DOC001001
+    200; DOC000014 `ARCHIVED`; total 1,000.
+
+  T4 implementation and local verification are marked complete; GitHub CI and the merge
+  remain pending (T4).
+- Added an RMS Mock API section to `README.md` and section 3 to `docs/runbook.md` (start
+  and stop, fixture selection, endpoints, pagination and filter examples, source-value
+  handling, tests, the live-server check, observed results and troubleshooting). Updated
+  the technology stack, repository structure and roadmap: T3 completed and merged
+  through PR #8, T4 current (T4).
 - Updated `README.md` with a Synthetic Data Generator section, the technology stack,
   repository structure and roadmap (T2 completed and merged through PR #7). T3
   implementation and local verification are marked complete; GitHub CI and the merge
