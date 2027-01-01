@@ -9,6 +9,46 @@ No versions have been released yet.
 
 ### Added
 
+- `data_generator/` deterministic synthetic data generator (T3) with `demo`, `small` and
+  `scale` profiles (exact volumes from architecture sections 3 and 9), seed 42 and
+  reference date 2026-12-30 by default. It generates departments, employees (seeded Faker
+  `en_IN` names) and department heads (EMS CSV), documents and chronological versions
+  (DMS JSON Lines), one RMS record per document, and workflow activities with nested
+  details (WMS JSON Lines). NumPy allocates profile-wide statuses and counts so totals
+  are exact. Each document has its own seeded random stream, so output is byte-identical
+  for any chunk size. The demo profile reproduces the section 9 fixture, with its
+  expected owner flags in `expected/demo_expected_results.json`.
+- Clean-fixture validation before writing, chunked streaming output (default 1,000
+  documents) and `generation_summary.json` with row counts and SHA-256 checksums. Output
+  goes to `data/generated/<profile>/`; an existing folder is never overwritten, and a
+  failed run leaves no partial folder (T3).
+- Controlled fault injection (`--inject-faults`) into a separate `faulty/` copy:
+  duplicate event, resigned owner, missing owner, invalid retention date, missing RMS
+  registration, RMS-only orphan, version gap and archive conflict, each on a different
+  ACTIVE document. Rows MySQL would reject (version 0, negative size) go to
+  `test_extracts/` only. `expected/expected_errors.json` lists the affected IDs, expected
+  rules and outcomes, clean and injected values, secondary effects and row counts (T3).
+- `python -m data_generator` command-line interface, and a separate explicit
+  `python -m data_generator.mysql_loader` that loads DMS fixtures in one transaction
+  (documents before versions, parameterized batches, loopback host and
+  `document_management_db` only, checksum and profile checks). It reports inserted,
+  unchanged and conflicting rows and rolls back on any conflict, unrelated existing row
+  or error. It never updates or deletes. Verified locally with the demo profile (T3).
+- T3 local verification results recorded in `docs/runbook.md` section 2.7 (owner runs
+  on WSL, MySQL 8.0.46):
+  - Demo loaded into MySQL; a repeated load gave 0 inserted, 4 unchanged, 0 conflicts.
+  - Small clean and faulty dry runs succeeded.
+  - Clean scale profile (955,050 rows, 244 MB, seed 42) generated twice in 38.847 s and
+    38.175 s with identical output.
+  - DDL rerun with the demo rows loaded: note 1050 and exit code 0, all four documents
+    preserved, `document_versions` still empty, so version-row preservation is not yet
+    verified.
+  - 229 tests passed with MySQL integration enabled.
+  - No scale data was loaded into MySQL, and nothing ran on Databricks (T3).
+- 98 unit tests for the generator, faults, determinism, chunk boundaries, CLI and the
+  loader. The loader tests use an in-memory fake database with transaction semantics.
+  No test connects to MySQL (T3).
+
 - `docs/runbook.md` (architecture section 23) for the DMS MySQL schema: prerequisites,
   configuration, execution order, MySQL CLI and SQLTools steps, schema verification,
   integration tests, transaction rollback, idempotency checks, observed results,
@@ -16,8 +56,8 @@ No versions have been released yet.
   Records the owner's local results on MySQL 8.0.46: both tables created, schema check
   passed, 39 of 39 integration tests passed after the test correction, zero rows left
   after rollback, and a second DDL run with note 1050, exit code 0 and identical
-  verification output. Repeated initialization was verified against empty tables only;
-  preservation of existing rows is not yet verified (T2).
+  verification output. Repeated initialization was verified against empty tables only
+  in T2; see the T3 entry for the populated `documents` table (T2).
 - `database/001_create_documents.sql` and `database/002_create_document_versions.sql`
   creating the DMS `documents` and `document_versions` tables with
   `CREATE TABLE IF NOT EXISTS` (InnoDB, utf8mb4, `utf8mb4_0900_ai_ci`, `DATETIME(6)` UTC
@@ -78,6 +118,13 @@ No versions have been released yet.
 
 ### Changed
 
+- Updated `README.md` with a Synthetic Data Generator section, the technology stack,
+  repository structure and roadmap (T2 completed and merged through PR #7). T3
+  implementation and local verification are marked complete; GitHub CI and the merge
+  remain pending.
+  Added section 2 to `docs/runbook.md` for generation, determinism checks, faults, MySQL
+  loading, observed local results, limitations and troubleshooting, and updated the T2
+  status lines (T3).
 - Rewrote `README.md` as public project documentation: business problem, source
   systems, target architecture, technology stack, medallion layers, data quality
   approach, repository structure, setup, planned first demo and roadmap (T1.3).

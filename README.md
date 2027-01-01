@@ -120,11 +120,11 @@ checksums are verified against the manifest after transfer.
 |---|---|---|---|
 | Python 3.12 | Generation, extraction, API and tests | Local WSL | Installed |
 | SQL | MySQL DDL and queries, Databricks reporting and reconciliation | Local WSL and Databricks | MySQL DDL and verification queries verified locally on MySQL 8.0.46 (T2) |
-| Pandas | CSV processing and tabular transformations | Local WSL | Installed, smoke-tested |
-| NumPy | Seeded numeric generation | Local WSL | Installed, smoke-tested |
-| Faker | Deterministic synthetic data generation | Local WSL | Installed, smoke-tested |
+| Pandas | CSV processing and tabular transformations | Local WSL | Installed; used in generator tests to read CSV fixtures (T3) |
+| NumPy | Seeded numeric generation | Local WSL | Used for profile-wide allocations in the generator (T3) |
+| Faker | Deterministic synthetic data generation | Local WSL | Seeded `en_IN` employee names in the generator (T3) |
 | MySQL 8.0 | DMS source database | Local WSL | DMS schema created and verified (8.0.46) |
-| MySQL Connector/Python | MySQL connectivity from Python | Local WSL | Connectivity verified |
+| MySQL Connector/Python | MySQL connectivity from Python | Local WSL | Used by the integration tests and the DMS fixture loader; demo load verified locally (T3) |
 | SQLAlchemy | Database access layer for MySQL extraction | Local WSL | Installed |
 | FastAPI | Mock RMS REST API | Local WSL | Installed, smoke-tested |
 | Uvicorn, Pydantic | API server and response models | Local WSL | Installed |
@@ -134,7 +134,7 @@ checksums are verified against the manifest after transfer.
 | PySpark | Distributed processing of Bronze, Silver and Gold | Databricks | Smoke-tested |
 | Databricks | Cloud compute, volumes and managed tables | Databricks | Smoke-tested |
 | Delta Lake | Bronze, Silver, Gold and audit tables | Databricks | Smoke-tested |
-| Pytest | Automated unit tests and opt-in MySQL integration tests | Local WSL | Configured, unit tests in place, MySQL integration tests written (not yet run) |
+| Pytest | Automated unit tests and opt-in MySQL integration tests | Local WSL | 190 unit tests; with the 39 opt-in MySQL integration tests enabled, 229 passed locally |
 | HTTPX | API tests through FastAPI's test client | Local WSL | Installed |
 | Ruff | Linting and format checks | Local WSL | Configured in `pyproject.toml` |
 | Git and GitHub | Version control, feature branches and pull requests | Local WSL and GitHub | In use |
@@ -207,6 +207,16 @@ document-data-pipeline/
 ├── config/
 │   ├── __init__.py
 │   └── settings.py            # Non-secret defaults, environment parsing and validation
+├── data_generator/
+│   ├── __main__.py, cli.py    # python -m data_generator (generation only)
+│   ├── profiles.py            # demo, small and scale volumes; seed and date defaults
+│   ├── ems.py, dms.py, rms.py, wms.py  # one module per source system
+│   ├── demo.py                # section 9 fixture and its expected results
+│   ├── generator.py           # chunked orchestration, validation and summary
+│   ├── validation.py          # clean fixture checks before faults are injected
+│   ├── faults.py              # fault injection and expected-errors manifest
+│   ├── writer.py, common.py   # stable CSV/JSON Lines output; seeds, IDs and dates
+│   └── mysql_loader.py        # explicit, transactional DMS load into MySQL
 ├── database/
 │   ├── 001_create_documents.sql          # DMS documents table (run first)
 │   ├── 002_create_document_versions.sql  # DMS document_versions table (run second)
@@ -218,7 +228,11 @@ document-data-pipeline/
 │   ├── integration/
 │   │   └── test_mysql_schema.py  # Opt-in MySQL schema and constraint tests
 │   └── unit/
-│       └── test_settings.py   # Unit tests for config/settings.py
+│       ├── conftest.py, fixture_reader.py  # Shared generated fixtures and file readers
+│       ├── test_settings.py   # Unit tests for config/settings.py
+│       ├── test_generator_demo.py, test_generator_small.py
+│       ├── test_generator_determinism.py, test_fault_injection.py
+│       └── test_mysql_loader.py, test_data_generator_cli.py
 ├── .env.example               # Secret-free configuration template
 ├── .gitignore                 # Excludes .venv, credentials, generated data, local settings
 ├── CHANGELOG.md               # Notable repository changes
@@ -237,13 +251,12 @@ Planned paths and contents. Each new directory will be created with its first us
 | Path | Planned contents |
 |---|---|
 | `docs/` | Data dictionary and demo evidence (in addition to the architecture and runbook) |
-| `data_generator/` | Profiles, linked generators, injected faults and expected answers |
 | `api/` | FastAPI service and response models |
 | `ingestion/` | MySQL, API, CSV and JSON readers and the manifest writer |
 | `notebooks/` | Numbered Databricks Python notebook sources |
 | `sql/` | Reporting and reconciliation queries |
 | `tests/` | More unit tests and small synthetic fixtures as components are built |
-| `data/generated/`, `data/extracted/` | Generated fixtures and batch exports (ignored by Git) |
+| `data/extracted/` | Batch exports (ignored by Git). `data/generated/` is already used by the generator and is also ignored |
 
 ## Getting Started
 
@@ -325,9 +338,8 @@ data generation, source extraction and Databricks will be added as each part is 
 
 **Status: implemented and verified locally on MySQL 8.0.46 (T2).** Both tables were
 created, the schema check passed, all 39 integration tests passed, and a second run of
-the DDL succeeded with an identical schema. GitHub CI for the T2 pull request and the
-merge are still pending. Full commands, observed results and recovery steps are in the
-[runbook](docs/runbook.md).
+the DDL succeeded with an identical schema. T2 was merged through pull request #7. Full
+commands, observed results and recovery steps are in the [runbook](docs/runbook.md).
 
 The Document Management System (DMS) is simulated by two tables in the existing local
 database `document_management_db`:
@@ -441,10 +453,17 @@ drift**, and it is detected in two ways:
 
 Run both after every first setup and every rerun.
 
-**Verified so far:** a second run of both scripts printed note 1050 for each table, both
-exit codes were 0, and the schema check output was identical to the first run. This was
-verified against **empty** tables. That existing rows survive a rerun is expected but not
-yet verified; it can be checked once T3 loads data. If drift is found, nothing is repaired
+**Verified so far:**
+
+- **Empty tables (T2):** a second run of both scripts printed note 1050 for each table,
+  both exit codes were 0, and the schema check output was identical to the first run.
+- **Populated `documents` table (T3):** after the demo fixture was loaded (4 documents),
+  both scripts were run again. Each printed note 1050 and exited with 0, and all four
+  documents were preserved unchanged.
+- **Not yet verified:** `document_versions` was still empty in that rerun (the demo has
+  no versions), so preserving existing version rows has not been shown.
+
+If drift is found, nothing is repaired
 automatically: review it and make a deliberate change by hand. Never drop or recreate a
 populated table to fix it. If `documents` exists with an incompatible definition,
 `002_create_document_versions.sql` can fail while creating the foreign key. That error is
@@ -483,6 +502,93 @@ committed, and no `DELETE`, `TRUNCATE`, `DROP` or DDL is run. One test confirms 
 separate connection that rolled-back rows are gone. The tests don't assume the tables are
 empty, so they keep working after the generator loads data (T3).
 
+## Synthetic Data Generator
+
+**Status (T3): implementation and local verification complete; GitHub CI and merge
+pending.** Verified on local WSL:
+
+- All three profiles were generated. The full clean scale profile (955,050 rows, 244 MB)
+  was generated twice with identical output, in about 38 s each.
+- The demo fixture was loaded into MySQL, and a repeated load changed nothing.
+- The small profile passed clean and faulty dry runs.
+
+Scale data was not loaded into MySQL, and nothing has run on Databricks. Commands,
+verification steps and observed results are in the
+[runbook](docs/runbook.md#2-synthetic-data-generator-t3).
+
+`data_generator/` creates deterministic, linked, synthetic source fixtures for all four
+source systems. Generation needs no database, network or credentials.
+
+| Profile | departments | employees | documents | document_versions | records | document_activities |
+|---|---:|---:|---:|---:|---:|---:|
+| `demo` | 2 | 3 | 4 | - | - | - |
+| `small` | 10 | 100 | 1,000 | 2,500 | 1,000 | 5,000 |
+| `scale` | 50 | 5,000 | 100,000 | 250,000 | 100,000 | 500,000 |
+
+Counts are exact for the clean fixture, before fault injection. The `demo` profile is the
+section 9 acceptance fixture, row for row, with its expected owner flags stored separately.
+
+```bash
+python -m data_generator --profile demo
+python -m data_generator --profile small
+python -m data_generator --profile small --inject-faults
+python -m data_generator --profile scale --chunk-size 1000
+```
+
+Options: `--seed` (default 42), `--reference-date` (default 2026-12-30, UTC; every
+generated event is earlier), `--output-dir` (default `data/generated`), `--chunk-size`
+(default 1000 documents) and `--inject-faults` (small and scale only).
+
+**Output** goes to `data/generated/<profile>/`, which Git ignores:
+
+```text
+data/generated/small/
+├── clean/                  # valid linked source fixtures
+│   ├── ems/departments.csv, employees.csv
+│   ├── dms/documents.jsonl, document_versions.jsonl
+│   ├── rms/records.jsonl                 # source for the future mock API (T4)
+│   └── wms/document_activities.jsonl     # nested details kept nested
+├── faulty/                 # copy of clean/ with known faults (--inject-faults)
+├── test_extracts/          # rows MySQL would reject; never loaded
+├── expected/               # expected answers, kept apart from every source folder
+└── generation_summary.json # parameters, row counts and SHA-256 of every file
+```
+
+An existing profile folder is never overwritten. Files are written to a temporary folder
+and renamed only when generation and validation succeed.
+
+**Determinism:** the same profile, seed and reference date produce byte-identical files,
+whatever the chunk size. NumPy draws the profile-wide allocations (statuses, version and
+activity counts), each document has its own seeded random stream, Faker is seeded, IDs
+are sequential and zero-padded, and no value depends on the system clock.
+
+**Faults** (`--inject-faults`) each hit a different ACTIVE document and are listed in
+`expected/expected_errors.json` with dataset, affected ID, document ID, expected rule,
+expected outcome, and clean and injected values:
+
+| Fault | Expected rule | Expected outcome |
+|---|---|---|
+| Duplicated activity event | `DUPLICATE_EVENT` | Duplicate, collapsed in Silver |
+| Resigned document owner | `INACTIVE_OWNER` | Kept and flagged |
+| Missing document owner | `MISSING_OWNER` | Kept and flagged |
+| Impossible retention end date (30 February) | `INVALID_DATE` | Rejected to quarantine |
+| Registration removed for an ACTIVE document | `MISSING_RMS` | Reconciliation issue |
+| RMS record without a DMS document | `MISSING_DMS` | Reconciliation issue |
+| Version 2 removed (gap) | `VERSION_GAP` | Kept and flagged |
+| DMS ACTIVE, RMS ARCHIVED | `ARCHIVE_CONFLICT` | Reconciliation issue |
+| Version number 0 (test extract only) | `NONPOSITIVE_VERSION` | Rejected to quarantine |
+| Negative file size (test extract only) | `NEGATIVE_SIZE` | Rejected to quarantine |
+
+**Loading DMS tables into MySQL** is a separate, explicit command. It loads `documents`
+and then `document_versions` in one transaction. It refuses to run unless the fixture's
+checksums match and the database holds no conflicting or unrelated rows. It never updates
+or deletes a row, and reloading an identical fixture inserts nothing:
+
+```bash
+python -m data_generator.mysql_loader --profile small --dry-run
+python -m data_generator.mysql_loader --profile small
+```
+
 ## Testing and Code Quality
 
 - **pytest** runs the automated tests in `tests/`.
@@ -506,6 +612,9 @@ them, so run it on purpose and review the diff afterwards.
 The unit tests use only synthetic values. They need no MySQL database, Databricks
 workspace, network access, real `.env` file or real credentials, and they guard against
 reading a local `.env` by accident.
+
+The generator tests write only to pytest temporary folders, and the loader tests use an
+in-memory fake database, so neither needs MySQL or credentials.
 
 The MySQL integration tests in `tests/integration/` are skipped unless
 `RUN_MYSQL_INTEGRATION=1` is set, so `python -m pytest` reports them as skipped, not
@@ -543,7 +652,9 @@ shows the latest result on `main`.
 
 ## First Working Demonstration
 
-**Planned acceptance criteria. The demo has not been run yet.**
+**Planned acceptance criteria. The demo has not been run yet.** Its source fixture and
+expected results are generated by `python -m data_generator --profile demo` (T3); the
+pipeline that processes them has not been built.
 
 The first demo uses three source datasets (`departments` and `employees` from EMS CSV,
 `documents` from DMS MySQL). It runs a small deterministic fixture through manual upload
@@ -587,8 +698,8 @@ Expected results:
 | T1.4 | Secret-free `.env.example` and configuration validation | Completed |
 | T1.5 | Local pytest and Ruff checks | Completed |
 | T1.6 | GitHub Actions for pull request checks | Completed |
-| T2 | MySQL DMS schema: DDL, verification queries and opt-in integration tests | Implementation and local verification complete; GitHub CI and merge pending |
-| T3 | Deterministic synthetic data generator and linked fixtures | Planned |
+| T2 | MySQL DMS schema: DDL, verification queries and opt-in integration tests | Completed (merged, PR #7) |
+| T3 | Deterministic synthetic data generator and linked fixtures | Implementation and local verification complete; GitHub CI and merge pending |
 | T4–T6 | Mock RMS API, extraction with manifests and Bronze loads | Planned |
 | T7–T10 | Silver, data quality, reconciliation and Gold reports | Planned |
 | T11–T14 | Incremental runs, failure recovery, measured optimization and reproducible demo guide | Planned |
