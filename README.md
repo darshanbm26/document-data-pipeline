@@ -119,11 +119,11 @@ checksums are verified against the manifest after transfer.
 | Technology | Purpose | Execution environment | Status |
 |---|---|---|---|
 | Python 3.12 | Generation, extraction, API and tests | Local WSL | Installed |
-| SQL | MySQL DDL and queries, Databricks reporting and reconciliation | Local WSL and Databricks | Planned |
+| SQL | MySQL DDL and queries, Databricks reporting and reconciliation | Local WSL and Databricks | MySQL DDL and verification queries verified locally on MySQL 8.0.46 (T2) |
 | Pandas | CSV processing and tabular transformations | Local WSL | Installed, smoke-tested |
 | NumPy | Seeded numeric generation | Local WSL | Installed, smoke-tested |
 | Faker | Deterministic synthetic data generation | Local WSL | Installed, smoke-tested |
-| MySQL 8.0 | DMS source database | Local WSL | Connectivity verified |
+| MySQL 8.0 | DMS source database | Local WSL | DMS schema created and verified (8.0.46) |
 | MySQL Connector/Python | MySQL connectivity from Python | Local WSL | Connectivity verified |
 | SQLAlchemy | Database access layer for MySQL extraction | Local WSL | Installed |
 | FastAPI | Mock RMS REST API | Local WSL | Installed, smoke-tested |
@@ -134,11 +134,11 @@ checksums are verified against the manifest after transfer.
 | PySpark | Distributed processing of Bronze, Silver and Gold | Databricks | Smoke-tested |
 | Databricks | Cloud compute, volumes and managed tables | Databricks | Smoke-tested |
 | Delta Lake | Bronze, Silver, Gold and audit tables | Databricks | Smoke-tested |
-| Pytest | Automated unit tests | Local WSL | Configured, configuration tests in place |
+| Pytest | Automated unit tests and opt-in MySQL integration tests | Local WSL | Configured, unit tests in place, MySQL integration tests written (not yet run) |
 | HTTPX | API tests through FastAPI's test client | Local WSL | Installed |
 | Ruff | Linting and format checks | Local WSL | Configured in `pyproject.toml` |
 | Git and GitHub | Version control, feature branches and pull requests | Local WSL and GitHub | In use |
-| GitHub Actions | Pull request lint, format and test automation | GitHub | Workflow added, first GitHub run pending |
+| GitHub Actions | Pull request lint, format and test automation | GitHub | In use for pull requests and pushes to `main` |
 
 "Smoke-tested" means the tool itself was checked on its own. No pipeline stage uses
 it yet.
@@ -207,9 +207,16 @@ document-data-pipeline/
 ├── config/
 │   ├── __init__.py
 │   └── settings.py            # Non-secret defaults, environment parsing and validation
+├── database/
+│   ├── 001_create_documents.sql          # DMS documents table (run first)
+│   ├── 002_create_document_versions.sql  # DMS document_versions table (run second)
+│   └── 003_verify_schema.sql             # Read-only schema and drift checks (run third)
 ├── docs/
-│   └── ARCHITECTURE.md        # Design v2 project specification
+│   ├── ARCHITECTURE.md        # Design v2 project specification
+│   └── runbook.md             # Setup, verification, recovery and observed results
 ├── tests/
+│   ├── integration/
+│   │   └── test_mysql_schema.py  # Opt-in MySQL schema and constraint tests
 │   └── unit/
 │       └── test_settings.py   # Unit tests for config/settings.py
 ├── .env.example               # Secret-free configuration template
@@ -229,8 +236,7 @@ Planned paths and contents. Each new directory will be created with its first us
 
 | Path | Planned contents |
 |---|---|
-| `docs/` | Runbook, data dictionary and demo evidence (in addition to the architecture) |
-| `database/` | Ordered MySQL DDL and read-only verification queries |
+| `docs/` | Data dictionary and demo evidence (in addition to the architecture and runbook) |
 | `data_generator/` | Profiles, linked generators, injected faults and expected answers |
 | `api/` | FastAPI service and response models |
 | `ingestion/` | MySQL, API, CSV and JSON readers and the manifest writer |
@@ -312,8 +318,170 @@ python -m config.settings
 The command prints the resolved settings with the password masked, or exits with status 1
 and names the missing or invalid key. `.env` is ignored by Git and must never be committed.
 
-Instructions for database setup, data generation, source extraction and Databricks
-will be added as each part is built.
+Database setup is described in [DMS MySQL Schema](#dms-mysql-schema). Instructions for
+data generation, source extraction and Databricks will be added as each part is built.
+
+## DMS MySQL Schema
+
+**Status: implemented and verified locally on MySQL 8.0.46 (T2).** Both tables were
+created, the schema check passed, all 39 integration tests passed, and a second run of
+the DDL succeeded with an identical schema. GitHub CI for the T2 pull request and the
+merge are still pending. Full commands, observed results and recovery steps are in the
+[runbook](docs/runbook.md).
+
+The Document Management System (DMS) is simulated by two tables in the existing local
+database `document_management_db`:
+
+| Table | One row represents | Primary key |
+|---|---|---|
+| `documents` | One current document: name, type, department, optional owner, lifecycle status, current version, expiry, file format and size | `document_id` |
+| `document_versions` | One historical version of a document: version number, who modified it, when, size and an optional change description | `version_id` |
+
+**Relationship:** one document has many versions (one-to-many). The foreign key
+`fk_document_versions_document_id` requires every version to reference an existing
+document. It uses `RESTRICT`, so a document that still has versions can't be deleted and
+version history is never removed by cascade. The unique constraint
+`uq_document_versions_document_id_version_number` allows each version number only once per
+document; other documents can reuse it.
+
+**Enforced in MySQL:** the primary keys, the foreign key, the unique version pair, positive
+`current_version` and `version_number`, and non-negative `file_size_kb` in both tables.
+The composite indexes `(updated_date, document_id)` and `(modified_date, version_id)`
+support ordered incremental extraction.
+
+**Deliberately not enforced in MySQL:** links to EMS departments and employees, status
+values, expiry after creation, and gap-free versions. These cross systems or are business
+rules, so the pipeline checks and reports them instead (architecture sections 5 and 18).
+`owner_id`, `expiry_date` and `change_description` are optional.
+
+**UTC timestamps:** `created_date`, `updated_date` and `modified_date` are `DATETIME(6)`
+(microsecond precision, no time zone). By project convention every stored value is UTC.
+Convert to UTC before writing and treat values as UTC when reading. `DATETIME` never
+shifts with the session time zone, unlike `TIMESTAMP`.
+
+### Required privileges
+
+The scripts create no database, user or grant. `pipeline_user` needs these privileges on
+`document_management_db`:
+
+| Privilege | Needed for |
+|---|---|
+| `CREATE` | Creating the two tables and their indexes |
+| `REFERENCES` | Creating the foreign key |
+| `SELECT` | Verification queries and integration tests |
+| `INSERT` | Integration tests only. Their rows are always rolled back |
+
+`DROP` is not needed: nothing in this project drops or empties a table.
+
+### Execution order
+
+Run the scripts in this order, against `document_management_db`:
+
+1. `database/001_create_documents.sql`
+2. `database/002_create_document_versions.sql`: needs `documents` for the foreign key
+3. `database/003_verify_schema.sql`: read-only, checks the result
+
+**With the MySQL CLI**, from the project root. `-p` without a value makes `mysql` prompt
+for the password, so it never appears in the command line or shell history:
+
+```bash
+mysql -h 127.0.0.1 -P 3306 -u pipeline_user -p --show-warnings \
+  document_management_db < database/001_create_documents.sql
+
+mysql -h 127.0.0.1 -P 3306 -u pipeline_user -p --show-warnings \
+  document_management_db < database/002_create_document_versions.sql
+
+mysql -h 127.0.0.1 -P 3306 -u pipeline_user -p --table \
+  document_management_db < database/003_verify_schema.sql
+```
+
+Never pass the password as `-pPASSWORD` or `--password=...`.
+
+**With VS Code SQLTools:** use a connection to `127.0.0.1:3306`, database
+`document_management_db`, user `pipeline_user`, with the password set to be asked on
+connect rather than saved. Open each script in order and run the whole file on the active
+connection. Each result set of `003_verify_schema.sql` opens in its own results tab.
+SQLTools session files (`*.session.sql`) are ignored by Git.
+
+### Inspecting the schema
+
+`003_verify_schema.sql` only reads: it contains `SELECT` and `SHOW` statements only. Each
+section returns a status column:
+
+| Section | Checks |
+|---|---|
+| 1 | Current database, MySQL version and connected user |
+| 2 | Both tables exist (`FOUND` or `MISSING`) |
+| 3 | InnoDB engine, utf8mb4 character set and `utf8mb4_0900_ai_ci` collation |
+| 4 | Column names, order, types, lengths, datetime precision, nullability and collation |
+| 5 | Primary keys, unique version pair and extraction indexes, with column order |
+| 6 | Foreign key target and `RESTRICT` delete and update rules |
+| 7 | CHECK constraint expressions and enforcement |
+| 8 | Number of columns, indexes, foreign keys and checks per table |
+| 9 | `SHOW CREATE TABLE` and exact `COUNT(*)` row counts |
+
+Every row should show `OK` or `FOUND`. If section 2 shows `MISSING`, stop after section 8:
+section 9 queries the tables directly and would fail.
+
+### Rerunning safely and schema drift
+
+The DDL uses `CREATE TABLE IF NOT EXISTS`. Rerunning it against existing tables changes
+nothing, keeps every row, and only prints note 1050 ("Table already exists"). The scripts
+contain no `DROP`, `TRUNCATE` or reset logic.
+
+`IF NOT EXISTS` does not check whether an existing table matches the script. A table
+created earlier with a different definition would be kept as it is. That is **schema
+drift**, and it is detected in two ways:
+
+- `003_verify_schema.sql` labels each column, index and constraint `OK`, `DRIFT` or
+  `UNEXPECTED ...`, and compares object counts to find missing ones.
+- The integration tests compare the live `information_schema` metadata with the expected
+  contract. Each difference is reported with the table and the column, index or
+  constraint it affects.
+
+Run both after every first setup and every rerun.
+
+**Verified so far:** a second run of both scripts printed note 1050 for each table, both
+exit codes were 0, and the schema check output was identical to the first run. This was
+verified against **empty** tables. That existing rows survive a rerun is expected but not
+yet verified; it can be checked once T3 loads data. If drift is found, nothing is repaired
+automatically: review it and make a deliberate change by hand. Never drop or recreate a
+populated table to fix it. If `documents` exists with an incompatible definition,
+`002_create_document_versions.sql` can fail while creating the foreign key. That error is
+intended and should be fixed the same way.
+
+### MySQL integration tests
+
+`tests/integration/test_mysql_schema.py` checks the schema and proves the constraints
+work: valid rows are accepted, and duplicate keys, duplicate version pairs, missing parent
+documents, non-positive versions and negative sizes are rejected with the expected MySQL
+error and constraint name. For a missing parent document MySQL may return either 1452
+(detailed message with the constraint name) or 1216 (generic message). MySQL 8.0.46 returned
+1216 here, and the test accepts both under strict conditions (see the
+[runbook](docs/runbook.md#111-troubleshooting)).
+
+They are **opt-in**. Without `RUN_MYSQL_INTEGRATION=1` they are reported as skipped, so the
+default `pytest` run and CI need no database or credentials. To run them after executing
+the three scripts:
+
+```bash
+RUN_MYSQL_INTEGRATION=1 python -m pytest -m mysql_integration -v
+```
+
+Observed locally: 39 passed in 2.38 s after the first DDL run and 39 passed in 2.82 s
+after the second. Afterwards both tables contained zero rows, confirming the rollback.
+
+Connection settings come from `config.settings` (environment variables and the private
+`.env`). The tests refuse to run unless the host is a loopback address (`127.0.0.1`,
+`localhost` or `::1`) and the database is `document_management_db`. Write tests only run
+after the schema check finds no drift.
+
+**Transactional cleanup:** each write test opens its own connection with autocommit
+disabled and starts an explicit transaction. It inserts synthetic rows whose IDs start with
+`IT` and end in a random suffix, then always rolls back in a `finally` block. Nothing is
+committed, and no `DELETE`, `TRUNCATE`, `DROP` or DDL is run. One test confirms from a
+separate connection that rolled-back rows are gone. The tests don't assume the tables are
+empty, so they keep working after the generator loads data (T3).
 
 ## Testing and Code Quality
 
@@ -338,6 +506,10 @@ them, so run it on purpose and review the diff afterwards.
 The unit tests use only synthetic values. They need no MySQL database, Databricks
 workspace, network access, real `.env` file or real credentials, and they guard against
 reading a local `.env` by accident.
+
+The MySQL integration tests in `tests/integration/` are skipped unless
+`RUN_MYSQL_INTEGRATION=1` is set, so `python -m pytest` reports them as skipped, not
+passed. See [MySQL integration tests](#mysql-integration-tests).
 
 ## Continuous Integration
 
@@ -367,8 +539,7 @@ python -m pytest -v
 Results appear in the repository's
 [Actions tab](https://github.com/darshanbm26/document-data-pipeline/actions/workflows/ci.yml)
 and in the checks section of each pull request. The badge at the top of this README
-shows the latest result on `main`. It may show no status until the workflow has been
-merged and has run on `main`.
+shows the latest result on `main`.
 
 ## First Working Demonstration
 
@@ -415,8 +586,9 @@ Expected results:
 | T1.3 | README, changelog, MIT license and directory map | Completed |
 | T1.4 | Secret-free `.env.example` and configuration validation | Completed |
 | T1.5 | Local pytest and Ruff checks | Completed |
-| T1.6 | GitHub Actions for pull request checks | Current: workflow implemented locally, GitHub run pending |
-| T2–T3 | MySQL DDL and deterministic synthetic data generator | Planned |
+| T1.6 | GitHub Actions for pull request checks | Completed |
+| T2 | MySQL DMS schema: DDL, verification queries and opt-in integration tests | Implementation and local verification complete; GitHub CI and merge pending |
+| T3 | Deterministic synthetic data generator and linked fixtures | Planned |
 | T4–T6 | Mock RMS API, extraction with manifests and Bronze loads | Planned |
 | T7–T10 | Silver, data quality, reconciliation and Gold reports | Planned |
 | T11–T14 | Incremental runs, failure recovery, measured optimization and reproducible demo guide | Planned |
@@ -427,6 +599,7 @@ been built.
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md): full design and implementation specification
+- [Runbook](docs/runbook.md): setup, verification, troubleshooting, recovery and observed results
 - [Claude Code instructions](CLAUDE.md): development rules for AI-assisted sessions
 - [Changelog](CHANGELOG.md): notable repository changes
 - [License](LICENSE): MIT License
