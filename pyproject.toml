@@ -11,6 +11,10 @@ addopts = ["-ra"]
 strict_config = true
 strict_markers = true
 strict_xfail = true
+# strict_markers requires every custom marker to be registered here.
+markers = [
+    "mysql_integration: opt-in tests against the local MySQL DMS database (run only when RUN_MYSQL_INTEGRATION=1)",
+]
 
 [tool.ruff]
 target-version = "py312"
