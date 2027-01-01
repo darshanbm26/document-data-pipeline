@@ -126,16 +126,16 @@ checksums are verified against the manifest after transfer.
 | MySQL 8.0 | DMS source database | Local WSL | DMS schema created and verified (8.0.46) |
 | MySQL Connector/Python | MySQL connectivity from Python | Local WSL | Used by the integration tests and the DMS fixture loader; demo load verified locally (T3) |
 | SQLAlchemy | Database access layer for MySQL extraction | Local WSL | Installed |
-| FastAPI | Mock RMS REST API | Local WSL | Installed, smoke-tested |
-| Uvicorn, Pydantic | API server and response models | Local WSL | Installed |
+| FastAPI | Mock RMS REST API | Local WSL | RMS mock API implemented and verified locally (T4) |
+| Uvicorn, Pydantic | API server and response models | Local WSL | Used by the RMS API; live Uvicorn run verified on WSL (T4) |
 | Requests | Paginated API extraction | Local WSL | Installed |
 | PyArrow | Parquet export of database extracts | Local WSL | Installed, smoke-tested |
 | python-dotenv | Loading local configuration from an ignored `.env` file | Local WSL | Installed |
 | PySpark | Distributed processing of Bronze, Silver and Gold | Databricks | Smoke-tested |
 | Databricks | Cloud compute, volumes and managed tables | Databricks | Smoke-tested |
 | Delta Lake | Bronze, Silver, Gold and audit tables | Databricks | Smoke-tested |
-| Pytest | Automated unit tests and opt-in MySQL integration tests | Local WSL | 190 unit tests; with the 39 opt-in MySQL integration tests enabled, 229 passed locally |
-| HTTPX | API tests through FastAPI's test client | Local WSL | Installed |
+| Pytest | Automated unit tests and opt-in MySQL integration tests | Local WSL | 289 unit tests; 39 opt-in MySQL integration tests (229 passed locally with them enabled in T3) |
+| HTTPX | API tests through FastAPI's test client | Local WSL | Used by the RMS API tests (T4) |
 | Ruff | Linting and format checks | Local WSL | Configured in `pyproject.toml` |
 | Git and GitHub | Version control, feature branches and pull requests | Local WSL and GitHub | In use |
 | GitHub Actions | Pull request lint, format and test automation | GitHub | In use for pull requests and pushes to `main` |
@@ -201,6 +201,12 @@ exceptions**:
 
 ```text
 document-data-pipeline/
+├── api/
+│   ├── __main__.py            # python -m api: Uvicorn on 127.0.0.1:8000
+│   ├── main.py                # FastAPI application factory and endpoints
+│   ├── models.py              # RMS record contract, query parameters, responses
+│   ├── repository.py          # Load once, validate, sort and page the snapshot
+│   └── settings.py            # RMS_PROFILE / RMS_VARIANT / RMS_DATA_DIR allowlist
 ├── .github/
 │   └── workflows/
 │       └── ci.yml             # GitHub Actions CI: lint, format check and unit tests
@@ -232,7 +238,8 @@ document-data-pipeline/
 │       ├── test_settings.py   # Unit tests for config/settings.py
 │       ├── test_generator_demo.py, test_generator_small.py
 │       ├── test_generator_determinism.py, test_fault_injection.py
-│       └── test_mysql_loader.py, test_data_generator_cli.py
+│       ├── test_mysql_loader.py, test_data_generator_cli.py
+│       └── test_rms_api.py, test_rms_api_settings.py  # RMS API (TestClient)
 ├── .env.example               # Secret-free configuration template
 ├── .gitignore                 # Excludes .venv, credentials, generated data, local settings
 ├── CHANGELOG.md               # Notable repository changes
@@ -251,7 +258,6 @@ Planned paths and contents. Each new directory will be created with its first us
 | Path | Planned contents |
 |---|---|
 | `docs/` | Data dictionary and demo evidence (in addition to the architecture and runbook) |
-| `api/` | FastAPI service and response models |
 | `ingestion/` | MySQL, API, CSV and JSON readers and the manifest writer |
 | `notebooks/` | Numbered Databricks Python notebook sources |
 | `sql/` | Reporting and reconciliation queries |
@@ -504,8 +510,7 @@ empty, so they keep working after the generator loads data (T3).
 
 ## Synthetic Data Generator
 
-**Status (T3): implementation and local verification complete; GitHub CI and merge
-pending.** Verified on local WSL:
+**Status (T3): completed and merged through pull request #8.** Verified on local WSL:
 
 - All three profiles were generated. The full clean scale profile (955,050 rows, 244 MB)
   was generated twice with identical output, in about 38 s each.
@@ -546,7 +551,7 @@ data/generated/small/
 ├── clean/                  # valid linked source fixtures
 │   ├── ems/departments.csv, employees.csv
 │   ├── dms/documents.jsonl, document_versions.jsonl
-│   ├── rms/records.jsonl                 # source for the future mock API (T4)
+│   ├── rms/records.jsonl                 # served by the RMS mock API (T4)
 │   └── wms/document_activities.jsonl     # nested details kept nested
 ├── faulty/                 # copy of clean/ with known faults (--inject-faults)
 ├── test_extracts/          # rows MySQL would reject; never loaded
@@ -588,6 +593,98 @@ or deletes a row, and reloading an identical fixture inserts nothing:
 python -m data_generator.mysql_loader --profile small --dry-run
 python -m data_generator.mysql_loader --profile small
 ```
+
+## RMS Mock API
+
+**Status (T4): implementation and local verification complete (99 in-process API tests
+and a live Uvicorn check on WSL); GitHub CI and merge pending.** Full steps and results
+are in the [runbook](docs/runbook.md#3-rms-mock-api-t4).
+
+The fictional Records Management System (RMS) is a small FastAPI service. It stands in
+for an independent upstream system that the T5 extractor will read over local HTTP. It
+serves one immutable snapshot of a generated records file and has no database access.
+
+**Start and stop** (from the project root, with the virtual environment active; stop with
+Ctrl+C):
+
+```bash
+python -m api                                   # small/clean, http://127.0.0.1:8000
+RMS_VARIANT=faulty python -m api                # small/faulty
+RMS_PROFILE=scale python -m api                 # scale/clean
+python -m api --port 8001                       # if port 8000 is in use
+```
+
+The host is always `127.0.0.1`. The fixture is chosen from an allowlist with environment
+variables, never from a request:
+
+| Variable | Values | Default |
+|---|---|---|
+| `RMS_PROFILE` | `small`, `scale` | `small` |
+| `RMS_VARIANT` | `clean`, `faulty` | `clean` |
+| `RMS_DATA_DIR` | Parent folder of the generated profiles | `data/generated` |
+
+The API serves `<RMS_DATA_DIR>/<profile>/<variant>/rms/records.jsonl`. Generate the
+fixture first (see [Synthetic Data Generator](#synthetic-data-generator)).
+`RMS_PROFILE=demo` is refused, because the demo fixture has no RMS data.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /health` | `{"status": "ok"}` when the fixture is loaded; HTTP 503 otherwise |
+| `GET /api/records` | One page of records, with optional timestamp filters |
+| `GET /api/records/{document_id}` | The record for one DMS `document_id`; 404 if none |
+| `GET /docs`, `GET /redoc`, `GET /openapi.json` | Swagger UI, ReDoc and the OpenAPI schema |
+
+`GET /api/records` query parameters:
+
+- `page`: from 1 (default 1).
+- `limit`: 1 to 1000 (default 100).
+- `updated_from`: inclusive, UTC.
+- `updated_before`: exclusive, UTC.
+
+Timestamps need `Z` or `+00:00`. Records are ordered by `last_updated`, then `record_id`.
+Filters apply before pagination, and `total` counts the filtered records. Invalid or
+unknown parameters return HTTP 422.
+
+```bash
+curl "http://127.0.0.1:8000/api/records?page=2&limit=3"
+curl "http://127.0.0.1:8000/api/records?updated_from=2026-01-01T00:00:00Z&updated_before=2026-07-01T00:00:00Z"
+curl "http://127.0.0.1:8000/api/records/DOC000001"
+```
+
+`GET /api/records?limit=1` on the small clean fixture (seed 42), formatted for reading:
+
+```json
+{"items": [{"record_id": "REC000805", "document_id": "DOC000805", "retention_years": 7,
+            "classification": "INTERNAL", "archive_status": "ACTIVE", "legal_hold": false,
+            "retention_start_date": "2023-12-31", "retention_end_date": "2030-12-31",
+            "last_updated": "2024-01-01T06:31:05.467271Z"}],
+ "page": 1, "limit": 1, "total": 1000, "next_page": 2}
+```
+
+A page beyond the last returns `"items": []` and `"next_page": null`.
+
+**Source values are served unchanged.** The faulty fixture's impossible retention date
+`2027-02-30` is returned as delivered, so that downstream data quality checks can detect
+it. A missing or structurally unusable fixture (invalid JSON, missing fields, a bad
+`last_updated` or a duplicate `record_id`) makes `/health` return 503.
+
+**Left to the T5 extractor:** retries with bounded backoff for timeouts, HTTP 429 and
+transient 5xx responses; `Retry-After`; detecting repeated pages, changed totals and
+incomplete extractions; and batch manifests. The mock API does not simulate those
+failures.
+
+**Live verification (owner, WSL, Uvicorn on `127.0.0.1:8000`):**
+
+- **Small clean:**
+  - `/health` returned 200, and `/docs`, `/redoc` and `/openapi.json` were accessible.
+  - All 1,000 unique records came back across 10 pages, in a stable order, and the last
+    page had `next_page: null`.
+  - A document lookup returned 200, an invalid page 422 and an unknown document 404.
+  - Filtering on calendar year 2025 returned 298 records.
+- **Small faulty:**
+  - DOC000007 kept the invalid date `2027-02-30`.
+  - DOC000010 returned 404 and the orphan registration DOC001001 returned 200.
+  - DOC000014 returned `ARCHIVED`, and the total stayed at 1,000.
 
 ## Testing and Code Quality
 
@@ -699,8 +796,9 @@ Expected results:
 | T1.5 | Local pytest and Ruff checks | Completed |
 | T1.6 | GitHub Actions for pull request checks | Completed |
 | T2 | MySQL DMS schema: DDL, verification queries and opt-in integration tests | Completed (merged, PR #7) |
-| T3 | Deterministic synthetic data generator and linked fixtures | Implementation and local verification complete; GitHub CI and merge pending |
-| T4–T6 | Mock RMS API, extraction with manifests and Bronze loads | Planned |
+| T3 | Deterministic synthetic data generator and linked fixtures | Completed (merged, PR #8) |
+| T4 | Mock RMS FastAPI: pagination, timestamp filters, document lookup | Current: implementation and local verification complete; GitHub CI and merge pending |
+| T5–T6 | Extraction with manifests and Bronze loads | Planned |
 | T7–T10 | Silver, data quality, reconciliation and Gold reports | Planned |
 | T11–T14 | Incremental runs, failure recovery, measured optimization and reproducible demo guide | Planned |
 

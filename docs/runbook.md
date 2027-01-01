@@ -4,9 +4,9 @@ How to set up, verify and recover each part of the pipeline, with the results ac
 observed. Architecture section 23 requires MySQL and Delta to be tested separately and
 their real results recorded here.
 
-**Current scope:** the local DMS MySQL schema (T2) and the synthetic data generator
-(T3). Later tasks (the API, extraction and the Databricks layers) will add their own
-sections. Nothing in this runbook has been run on Databricks.
+**Current scope:** the local DMS MySQL schema (T2), the synthetic data generator (T3)
+and the RMS mock API (T4). Later tasks (extraction and the Databricks layers) will add
+their own sections. Nothing in this runbook has been run on Databricks.
 
 ## 1. DMS MySQL schema (T2)
 
@@ -310,7 +310,7 @@ Folder layout, for example `data/generated/small/`:
 |---|---|
 | `clean/ems/departments.csv`, `clean/ems/employees.csv` | EMS daily CSV sources |
 | `clean/dms/documents.jsonl`, `clean/dms/document_versions.jsonl` | DMS rows for the MySQL loader |
-| `clean/rms/records.jsonl` | RMS source fixture for the future mock API (T4) |
+| `clean/rms/records.jsonl` | RMS source fixture served by the mock API (section 3) |
 | `clean/wms/document_activities.jsonl` | WMS events with nested `details` |
 | `faulty/...` | Same files with the faults in 2.5 |
 | `test_extracts/dms/document_versions.jsonl` | Rows MySQL would reject. Never loaded |
@@ -545,3 +545,230 @@ Fault targets for `small` with seed 42 and reference date 2026-12-30:
 | `Load refused: ... holds profile ...` | `--profile` does not match the folder's summary |
 | `Load refused: ... conflicting ... unrelated` | The database holds different or other rows. Nothing was changed. See 2.6 |
 | `MySQL error <errno>` | The load was rolled back. See 1.11 for error codes |
+
+## 3. RMS mock API (T4)
+
+### 3.1 Purpose and boundaries
+
+The API simulates the Records Management System, an independent upstream source, over
+local HTTP (architecture sections 2 and 14). It serves one generated records file as an
+immutable snapshot. It does not connect to MySQL, reads no `.env` and needs no
+credentials.
+
+The future T5 extractor is responsible for client-side behaviour. The API does not
+simulate any of these failures:
+
+- Retrying timeouts, HTTP 429 and transient 5xx responses at most three times with
+  increasing delays, and honouring `Retry-After`.
+- Stopping on repeated page numbers, missing keys, changed totals or incomplete counts.
+- Writing batch manifests.
+
+### 3.2 Prerequisites
+
+Generate the fixture you want to serve (section 2.2). The API reads:
+
+| `RMS_PROFILE` / `RMS_VARIANT` | File, under `RMS_DATA_DIR` (default `data/generated`) |
+|---|---|
+| `small` / `clean` (default) | `small/clean/rms/records.jsonl` (1,000 records) |
+| `small` / `faulty` | `small/faulty/rms/records.jsonl` (1,000 records with the RMS faults of 2.5) |
+| `scale` / `clean` | `scale/clean/rms/records.jsonl` (100,000 records) |
+| `scale` / `faulty` | `scale/faulty/rms/records.jsonl`, only if generated with `--inject-faults` |
+
+`RMS_PROFILE=demo` stops the command with a configuration error: the demo fixture has no
+RMS data, and the API never silently serves another profile. Unknown profiles or
+variants are refused the same way.
+
+### 3.3 Start and stop
+
+```bash
+.venv/bin/python -m api                                  # small/clean
+RMS_VARIANT=faulty .venv/bin/python -m api               # small/faulty
+RMS_PROFILE=scale .venv/bin/python -m api                # scale/clean
+RMS_DATA_DIR=/path/to/output .venv/bin/python -m api     # another generator --output-dir
+```
+
+The server always binds to `127.0.0.1:8000`; use `--port` to change only the port. The
+fixture is loaded once at startup. The log shows
+`Serving <n> RMS records from fixture <profile>/<variant>`, or an error explaining why
+the fixture is unavailable. Stop the server with Ctrl+C. Restart it to serve a
+regenerated or different fixture: a running server never rereads its file.
+
+`python -m api` starts Uvicorn with the application factory
+`api.main:create_app`. It never binds to `0.0.0.0`. Databricks cannot reach this
+service, and it must never be exposed publicly (section 15).
+
+### 3.4 Endpoints
+
+| URL | Result |
+|---|---|
+| `http://127.0.0.1:8000/health` | 200 `{"status": "ok"}`, or 503 `{"status": "unavailable", "detail": ...}` |
+| `http://127.0.0.1:8000/api/records` | One page: `items`, `page`, `limit`, `total`, `next_page` |
+| `http://127.0.0.1:8000/api/records/{document_id}` | One record by DMS `document_id` |
+| `http://127.0.0.1:8000/docs` | Swagger UI |
+| `http://127.0.0.1:8000/redoc` | ReDoc |
+| `http://127.0.0.1:8000/openapi.json` | OpenAPI schema |
+
+`/docs` and `/redoc` load their JavaScript from a public CDN in the browser. The API
+itself makes no outbound connections.
+
+### 3.5 Pagination and filters
+
+- **Order:** `last_updated` ascending, then `record_id`. Records updated at the same
+  instant are ordered by `record_id`, so every page is stable.
+- **Parameters:** `page` of at least 1 (default 1). `limit` from 1 to 1000 (default 100).
+- **Filters:** `updated_from` is inclusive and `updated_before` is exclusive. Both are
+  ISO 8601 UTC with a time part and `Z` or `+00:00`, for example
+  `2026-01-01T00:00:00Z`. They apply before pagination, and `total` counts the filtered
+  records.
+- **Paging:** `next_page` is `page + 1` while more records remain, and `null` on the last
+  page. A page beyond the end returns `"items": []`, the filtered `total`, and
+  `"next_page": null`.
+- **HTTP 422 with no echoed input:**
+  - `page` below 1, `limit` outside 1 to 1000, or non-integer values.
+  - Unknown parameters.
+  - Timestamps without a time zone, with a non-UTC offset, date-only, as Unix seconds,
+    or otherwise unparseable.
+  - `updated_from` equal to or later than `updated_before`.
+
+```bash
+# Page through everything, 250 records at a time
+curl "http://127.0.0.1:8000/api/records?page=1&limit=250"
+
+# First half of 2026 only
+curl "http://127.0.0.1:8000/api/records?updated_from=2026-01-01T00:00:00Z&updated_before=2026-07-01T00:00:00Z"
+
+# Same, with +00:00 (URL-encode + as %2B)
+curl "http://127.0.0.1:8000/api/records?updated_from=2026-01-01T00:00:00%2B00:00"
+
+# One document's registration, and the faulty feed's impossible date
+curl "http://127.0.0.1:8000/api/records/DOC000007"
+```
+
+### 3.6 Source values and fixture errors
+
+Records are served as the exact JSON text of the source file. When loading, the API
+checks the structure it depends on:
+
+- every line is a JSON object with exactly the nine contract fields;
+- `record_id` and `document_id` are non-empty strings, and `record_id` is unique;
+- `last_updated` is a UTC timestamp;
+- the other fields are a string, integer, Boolean or null as delivered. No type is
+  converted, so `legal_hold: "yes"` stays a string.
+
+A structural failure leaves the server running, with `/health` and the record endpoints
+returning 503 and the reason in the server log only. Business-quality faults are
+served unchanged for downstream detection, for example `retention_end_date:
+"2027-02-30"` (`INVALID_DATE`, DOC000007 in small/faulty).
+
+| Case | Response |
+|---|---|
+| Document with no record (for example `MISSING_RMS`, DOC000010 in small/faulty) | 404 `{"detail": "No record for this document"}` |
+| Lookup by `record_id` instead of `document_id` | 404 |
+| `document_id` longer than 20 characters | 422 |
+| Two records for one document (a source fault) | 409 on lookup; the list still serves both |
+
+### 3.7 Tests
+
+```bash
+.venv/bin/python -m pytest tests/unit/test_rms_api.py tests/unit/test_rms_api_settings.py -v
+```
+
+The tests use FastAPI's `TestClient` inside the test process, with fixtures written to
+temporary folders. They need no generated data, running server, MySQL or network, so
+they also run in GitHub Actions. One test uses the small profile, which the test session
+generates in a temporary folder.
+
+When `TestClient` is imported, the locked Starlette version prints
+`StarletteDeprecationWarning: Using httpx with starlette.testclient is deprecated`. It
+is informational: the tests pass. The warning is not suppressed, and changing
+dependencies is outside T4.
+
+### 3.8 Live server check
+
+Run from the project root. Use two terminals: one for the server, one for the requests.
+
+1. Terminal 1: start the server with `.venv/bin/python -m api` (small/clean). Wait for
+   the log line `Serving 1000 RMS records from fixture small/clean` and the Uvicorn line
+   `Uvicorn running on http://127.0.0.1:8000`.
+2. Terminal 2:
+
+   ```bash
+   curl -i http://127.0.0.1:8000/health                                   # 200 {"status":"ok"}
+   curl "http://127.0.0.1:8000/api/records?page=1&limit=100"               # first page, next_page 2
+   curl "http://127.0.0.1:8000/api/records?page=10&limit=100"              # last page, next_page null
+   curl -i "http://127.0.0.1:8000/api/records?page=0"                      # 422
+   curl -i http://127.0.0.1:8000/api/records/DOC000001                     # 200
+   curl -i http://127.0.0.1:8000/api/records/DOC999999                     # 404
+   curl "http://127.0.0.1:8000/api/records?updated_from=2025-01-01T00:00:00Z&updated_before=2026-01-01T00:00:00Z&limit=1"
+   ```
+
+   Open `http://127.0.0.1:8000/docs`, `/redoc` and `/openapi.json` in a browser.
+3. Page through all ten pages of 100 and check that the 1,000 `record_id` values are
+   unique and that repeating a request returns the same order.
+4. Stop the server with Ctrl+C in terminal 1, then restart it with the faulty fixture:
+   `RMS_VARIANT=faulty .venv/bin/python -m api`. Check:
+
+   ```bash
+   curl http://127.0.0.1:8000/api/records/DOC000007     # retention_end_date "2027-02-30"
+   curl -i http://127.0.0.1:8000/api/records/DOC000010  # 404, no RMS record
+   curl -i http://127.0.0.1:8000/api/records/DOC001001  # 200, orphan registration
+   curl http://127.0.0.1:8000/api/records/DOC000014     # archive_status "ARCHIVED"
+   curl "http://127.0.0.1:8000/api/records?limit=1"      # total 1000
+   ```
+
+5. Stop the server with Ctrl+C. Check that nothing still listens on the port with
+   `ss -ltnp 'sport = :8000'`.
+
+### 3.9 Observed results
+
+#### Owner's live verification (WSL, Uvicorn on 127.0.0.1:8000)
+
+Small clean fixture (`python -m api`):
+
+| Check | Result |
+|---|---|
+| Startup | Uvicorn started on `127.0.0.1:8000` |
+| `GET /health` | HTTP 200 |
+| `/docs`, `/redoc`, `/openapi.json` | All accessible |
+| Full traversal | 1,000 unique records across 10 pages of 100 |
+| Ordering | Stable sorting verified |
+| First and last page | Verified; the final `next_page` was `null` |
+| `GET /api/records/{document_id}` | HTTP 200 for an existing document |
+| Invalid `page` | HTTP 422 |
+| Unknown document | HTTP 404 |
+| UTC timestamp filters | Verified; calendar year 2025 (`updated_from=2025-01-01T00:00:00Z`, `updated_before=2026-01-01T00:00:00Z`) returned 298 records |
+
+Small faulty fixture (`RMS_VARIANT=faulty python -m api`):
+
+| Check | Result |
+|---|---|
+| DOC000007 | Invalid date `2027-02-30` preserved |
+| DOC000010 | HTTP 404, as expected (no RMS record) |
+| DOC001001 | HTTP 200 for the orphan registration (no matching DMS document) |
+| DOC000014 | `archive_status` `ARCHIVED`, as expected |
+| Total | 1,000 records |
+
+All live checks on both fixtures passed.
+
+#### Automated checks (T4 implementation session)
+
+| Check | Result |
+|---|---|
+| Full suite `pytest -q` | 289 passed, including 99 new API tests; 39 skipped (MySQL integration tests are opt-in); 1 Starlette deprecation warning |
+| `ruff check .`, `ruff format --check .` | Passed |
+| `pip check` | No broken requirements |
+| In-process, small/clean and small/faulty | Health ok, total 1000. DOC000007 served `2027-02-30` from faulty and `2027-11-17` from clean. DOC000010 returned 404 from faulty |
+| In-process, scale/clean | Startup load about 3.2 s; one 1,000-record page about 15 ms; peak process memory about 138 MB |
+
+The scale figures are single in-process measurements, not benchmarks. The scale fixture
+was not served through a live Uvicorn server. GitHub CI and the merge are still pending.
+
+### 3.10 Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `[Errno 98] address already in use` | Port 8000 is taken. Find the process with `ss -ltnp 'sport = :8000'` and stop it if it is yours, or run `python -m api --port 8001` and set `RECORDS_API_URL=http://127.0.0.1:8001` for the extractor |
+| `Configuration error: RMS_PROFILE=demo is not available` | Use `small` or `scale` |
+| `/health` returns 503 | The fixture is missing or malformed. Check the server log line `RMS fixture ... unavailable: ...`, then generate the profile (2.2) and restart |
+| 422 on a timestamp | Add `Z` or `+00:00` and a time part, and URL-encode `+` as `%2B` |
+| Data looks stale after regenerating | The snapshot is loaded once. Restart the server |
