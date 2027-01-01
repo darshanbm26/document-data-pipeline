@@ -9,6 +9,8 @@ immutable snapshot of a generated records file:
   starts, ``/health`` reports 503, and the record endpoints return 503.
 * Records are served exactly as delivered, including intentional
   business-quality faults.
+* ``/health`` reports the fixture's profile and variant next to ``status``,
+  so the extractor can confirm it reads the intended source snapshot.
 
 Client-side responsibilities (retries, 429 and Retry-After handling, repeated
 page or changed total detection, manifests) belong to the T5 extractor.
@@ -124,9 +126,15 @@ def create_app(fixture: RmsFixture | None = None) -> FastAPI:
         if request.app.state.snapshot is None:
             return JSONResponse(
                 status_code=503,
-                content=UnavailableResponse(detail=UNAVAILABLE_DETAIL).model_dump(),
+                content=UnavailableResponse(
+                    detail=UNAVAILABLE_DETAIL,
+                    profile=fixture.profile,
+                    variant=fixture.variant,
+                ).model_dump(),
             )
-        return HealthResponse(status="ok")
+        return HealthResponse(
+            status="ok", profile=fixture.profile, variant=fixture.variant
+        )
 
     @app.get(
         "/api/records",

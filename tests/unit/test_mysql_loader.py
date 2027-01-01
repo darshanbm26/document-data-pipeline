@@ -317,3 +317,169 @@ def test_main_reports_missing_configuration_without_connecting(
     )
     assert exit_code == 1
     assert "MYSQL_PASSWORD" in capsys.readouterr().err
+
+
+# --- Allowlisted databases ---------------------------------------------------
+
+SMALL_DB = "document_management_small_db"
+SMALL_SETTINGS = MySQLSettings(
+    "127.0.0.1", 3306, SMALL_DB, "pipeline_user", "SYNTHETIC-not-a-real-password"
+)
+
+
+def load_small_db(database: FakeDatabase, folder: Path, profile: str, **kwargs: Any):
+    return load_fixture(
+        folder,
+        profile,
+        kwargs.pop("variant", "clean"),
+        SMALL_SETTINGS,
+        database.connect,
+        **kwargs,
+    )
+
+
+def test_allowlist_is_exactly_the_two_local_databases() -> None:
+    assert mysql_loader.ALLOWED_DATABASES == {
+        "document_management_db": {"demo", "small", "scale"},
+        "document_management_small_db": {"small"},
+    }
+
+
+@pytest.mark.parametrize("profile", ["demo", "small"])
+def test_default_database_still_accepts_its_profiles(
+    demo_dir: Path, small_dir: Path, profile: str
+) -> None:
+    database = FakeDatabase("document_management_db")
+    folder = demo_dir if profile == "demo" else small_dir
+    assert load(database, folder, profile).committed
+
+
+@pytest.mark.parametrize("variant", ["clean", "faulty"])
+def test_small_database_loads_the_small_profile(small_dir: Path, variant: str) -> None:
+    database = FakeDatabase(SMALL_DB)
+    report = load_small_db(database, small_dir, "small", variant=variant)
+    assert report.committed
+    assert counts(database)["documents"] == 1_000
+    expected_versions = 2_500 if variant == "clean" else 2_499
+    assert counts(database)["document_versions"] == expected_versions
+    assert database.connections[0].closed
+
+
+def test_small_database_reload_is_idempotent(small_dir: Path) -> None:
+    database = FakeDatabase(SMALL_DB)
+    load_small_db(database, small_dir, "small")
+    report = load_small_db(database, small_dir, "small")
+    assert [t.inserted for t in report.tables] == [0, 0]
+    assert [t.unchanged for t in report.tables] == [1_000, 2_500]
+
+
+def test_small_database_keeps_mixed_variant_protection(small_dir: Path) -> None:
+    database = FakeDatabase(SMALL_DB)
+    load_small_db(database, small_dir, "small")
+    before = {table: dict(rows) for table, rows in database.tables.items()}
+    with pytest.raises(LoadRefusedError, match="conflict"):
+        load_small_db(database, small_dir, "small", variant="faulty")
+    assert database.tables == before
+
+
+@pytest.mark.parametrize("profile", ["demo", "scale"])
+def test_small_database_refuses_other_profiles_before_connecting(
+    demo_dir: Path, profile: str
+) -> None:
+    with pytest.raises(LoadRefusedError, match="accepts only the small profile"):
+        load_fixture(demo_dir, profile, "clean", SMALL_SETTINGS, never_connect)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "other_db",
+        "document_management_scale_db",
+        "document_management_small_db_copy",
+        "DOCUMENT_MANAGEMENT_SMALL_DB",
+        " document_management_small_db",
+        "document_management_db; DROP TABLE documents",
+        "mysql",
+    ],
+)
+def test_unknown_databases_are_refused_before_connecting(
+    small_dir: Path, name: str
+) -> None:
+    settings = MySQLSettings("127.0.0.1", 3306, name, "u", "p")
+    with pytest.raises(LoadRefusedError, match="MYSQL_DATABASE must be"):
+        load_fixture(small_dir, "small", "clean", settings, never_connect)
+
+
+@pytest.mark.parametrize("host", ["db.example.test", "10.0.0.5", "0.0.0.0"])
+def test_small_database_on_a_non_local_host_is_refused(
+    small_dir: Path, host: str
+) -> None:
+    settings = MySQLSettings(host, 3306, SMALL_DB, "u", "p")
+    with pytest.raises(LoadRefusedError, match="loopback"):
+        load_fixture(small_dir, "small", "clean", settings, never_connect)
+
+
+@pytest.mark.parametrize(
+    ("configured", "connected"),
+    [
+        (SMALL_DB, "document_management_db"),
+        ("document_management_db", SMALL_DB),
+        (SMALL_DB, None),
+    ],
+)
+def test_connected_database_must_match_the_configured_one(
+    small_dir: Path, configured: str, connected: str | None
+) -> None:
+    database = FakeDatabase(name=connected)  # type: ignore[arg-type]
+    settings = MySQLSettings("127.0.0.1", 3306, configured, "u", "p")
+    with pytest.raises(LoadRefusedError, match="unexpected database"):
+        load_fixture(small_dir, "small", "clean", settings, database.connect)
+    assert database.commits == 0 and database.connections[0].closed
+    assert counts(database) == {"documents": 0, "document_versions": 0}
+
+
+def test_main_selects_the_small_database_through_mysql_database(
+    monkeypatch: pytest.MonkeyPatch,
+    small_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import mysql.connector
+
+    from config.settings import get_mysql_settings
+
+    # Synthetic environment mapping: the real environment and .env are not read.
+    environ = {"MYSQL_DATABASE": SMALL_DB, "MYSQL_PASSWORD": "SYNTHETIC-password"}
+    database = FakeDatabase(SMALL_DB)
+    monkeypatch.setattr(
+        mysql_loader, "get_mysql_settings", lambda: get_mysql_settings(environ)
+    )
+    monkeypatch.setattr(mysql.connector, "connect", database.connect)
+    exit_code = mysql_loader.main(
+        ["--profile", "small", "--input-dir", str(small_dir.parent)]
+    )
+    out = capsys.readouterr()
+    assert exit_code == 0, out.err
+    assert "committed" in out.out
+    assert counts(database) == {"documents": 1_000, "document_versions": 2_500}
+    assert "SYNTHETIC-password" not in out.out + out.err
+
+
+def test_main_refuses_demo_into_the_small_database(
+    monkeypatch: pytest.MonkeyPatch,
+    demo_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import mysql.connector
+
+    from config.settings import get_mysql_settings
+
+    environ = {"MYSQL_DATABASE": SMALL_DB, "MYSQL_PASSWORD": "SYNTHETIC-password"}
+    monkeypatch.setattr(
+        mysql_loader, "get_mysql_settings", lambda: get_mysql_settings(environ)
+    )
+    monkeypatch.setattr(mysql.connector, "connect", never_connect)
+    exit_code = mysql_loader.main(
+        ["--profile", "demo", "--input-dir", str(demo_dir.parent)]
+    )
+    assert exit_code == 1
+    assert "accepts only the small profile" in capsys.readouterr().err

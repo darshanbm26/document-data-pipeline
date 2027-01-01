@@ -9,6 +9,87 @@ No versions have been released yet.
 
 ### Added
 
+- Deterministic source-profile verification for extraction, replacing the 95%
+  cross-source alignment threshold (T5):
+  - **Database binding:** each profile is bound to one MySQL database. demo uses
+    `document_management_db`, small uses `document_management_small_db`, and scale uses
+    `document_management_db`. An unbound `MYSQL_DATABASE` is refused before connecting.
+  - **Connected database:** after connecting, `SELECT DATABASE()` must confirm the
+    configured database.
+  - **RMS identity:** before full extraction, `/health` must report the requested
+    profile and variant.
+  - **Overlap:** cross-source overlap figures are printed for information only and never
+    block a batch, so legitimate orphans and missing registrations are not rejected.
+- `GET /health` reports the served fixture's `profile` and `variant` beside `status`, in
+  both the 200 and 503 responses and in OpenAPI (T5).
+- `database/003_verify_schema.sql` reports `OK` for both approved databases,
+  `document_management_db` and `document_management_small_db`, and still reports
+  `UNEXPECTED DATABASE` for any other (T5).
+- 34 regression tests (T5):
+  - database bindings and misrouted connections
+  - API fixture mismatches
+  - `check_fixture`
+  - `/health` identity
+  - informational overlap
+  - the `003` identity check and its read-only statements
+- The DMS loader accepts a second allowlisted local database,
+  `document_management_small_db`, restricted to the small profile and selected with the
+  existing `MYSQL_DATABASE` variable. It lets a live six-dataset small extraction run
+  without changing the demo rows in `document_management_db`, which still accepts every
+  profile (T5).
+  - Any other database name is refused before connecting.
+  - The loopback-host rule and the mixed-profile and mixed-variant protection are
+    unchanged.
+  - After connecting, `SELECT DATABASE()` must now match the configured database.
+  - 24 regression tests cover both databases, wrong profiles, unknown names, non-local
+    hosts, mismatched connected databases and selection through `MYSQL_DATABASE`.
+- `ingestion/` local source extraction into immutable batches under
+  `data/extracted/<batch_id>/` (T5):
+  - **Sources:**
+    - EMS CSV and WMS JSON Lines drops are copied byte for byte. CSV is checked with
+      pandas plus a field-count check; each JSON Lines line must be one object.
+    - DMS `documents` and `document_versions` are read from MySQL in one read-only,
+      consistent-snapshot transaction, with allowlisted tables, explicit columns and
+      primary-key ordering. They are written in chunks to Parquet with DDL types,
+      nulls and microsecond UTC timestamps.
+    - RMS records come from every page of `GET /api/records` and are written unchanged
+      as JSON Lines.
+  - **Modes:** `demo` (departments, employees and documents only; no RMS, WMS or
+    versions) and full (`small` or `scale`, `clean` or `faulty`, all six datasets).
+  - **RMS client:**
+    - Connection and read timeouts, and no redirects.
+    - At most three retries for timeouts, 429 and 500/502/503/504 with 1/2/4 s delays;
+      `Retry-After` honoured up to 60 s.
+    - Stops on missing keys, wrong page or limit, changed totals, invalid `next_page`,
+      repeated or overlapping pages, short pages and incomplete counts.
+  - **Publication:**
+    - A new run ID per attempt, in a hidden staging folder.
+    - `manifest.json` written last with `schema_version`, `batch_id`, `run_id`,
+      `profile`, `mode`, `variant`, `as_of_utc` and per-file `dataset`, `file`,
+      `source_system`, `bytes`, `row_count` and streaming `sha256`.
+    - The staged batch is verified before one atomic rename.
+    - Published batches are never overwritten, and failed attempts leave nothing
+      behind.
+  - **Source alignment check:** before publishing, at least 95% of cross-source keys
+    had to match. This was superseded in the same task by deterministic source-profile
+    verification (above).
+  - **Empty datasets:** refused.
+  - **Errors:** sanitized; no credentials, URL, source content or absolute paths.
+- `python -m ingestion verify --batch-id <id>`, an independent batch check that needs no
+  MySQL or API (T5):
+  - manifest keys, the datasets the mode requires, duplicate and unexpected entries
+  - fixed file names, so no path traversal, and no links or unlisted files
+  - sizes and SHA-256 before parsing
+  - independent CSV, JSON Lines and Parquet (schema and row) counts
+
+  Exit code 1 on any problem.
+- `python -m ingestion extract` with `--profile`, `--variant`, `--batch-id`,
+  `--output-dir`, `--source-dir`, `--chunk-size` and `--page-size`. It prints a summary of
+  datasets, counts, checksums, RMS pages and retries, and the verification status (T5).
+- 207 unit tests for extraction, sources, the RMS client, verification and the CLI (T5).
+  They use a fake MySQL connection, scripted HTTP responses and the real RMS API called
+  in-process, with fixtures in temporary folders. No database, server, network or
+  `.env` is needed.
 - `api/` mock Records Management System (RMS) built with FastAPI (T4). It has three
   business endpoints:
   - `GET /health`: 200 `{"status": "ok"}`, or 503 when the fixture is unavailable.
@@ -148,6 +229,41 @@ No versions have been released yet.
 
 ### Changed
 
+- Recorded the owner's live T5 results in `README.md` and `docs/runbook.md` (sections 2.7,
+  4.1, 4.9 and 4.10):
+  - **`document_management_small_db`:** created separately, with the demo database
+    preserved. The faulty small load committed, and a repeated dry run reported 0
+    inserts and 0 conflicts.
+  - **Demo batch `demo-live-001`:**
+    - 2 / 3 / 4 records; all three files verified.
+    - A duplicate batch ID and a corrupted CSV copy were rejected, and the original
+      stayed intact.
+  - **Full batch `small-faulty-live-001`:**
+    - 10 / 100 / 1,000 / 2,499 / 1,000 / 5,001 records, 9,610 in total.
+    - All six files verified, with checksums and counts matching.
+    - RMS took 10 pages of 100 records with 0 retries, using MySQL chunk size 500.
+    - RMS/DMS overlap was 99.9%, consistent with the injected faults.
+  - **Final checks:** 593 tests passed in 18.62 s with none skipped; Ruff, the format
+    check (57 files) and `pip check` passed.
+
+  T5 implementation and local verification are marked complete; GitHub Actions and the
+  merge remain pending. No scale extraction or Databricks step was performed (T5).
+- Updated the T4 health test for the new `/health` body (`profile` and `variant` are
+  null for a fixture without identity).
+- Documented source-profile verification, the new `/health` body and the `003` identity
+  check in `README.md` and `docs/runbook.md` (sections 2.6.1, 3.4, 4.3, 4.7, 4.8, 4.9
+  and 4.12) (T5).
+- Documented the isolated small-profile database (T5):
+  - `README.md`: the configuration table, the loader and the extraction sections.
+  - `docs/runbook.md` 2.6.1: `CREATE DATABASE`, minimum grants, DDL and loading steps.
+  - `docs/runbook.md` 4.9: the positive live full-extraction steps.
+- Added a Data Extraction section to `README.md` and section 4 to `docs/runbook.md`
+  (source mapping, prerequisites, commands, batch layout, manifest format,
+  verification, failure handling, tests, owner live-verification steps, the future
+  manual Databricks transfer with the manifest uploaded last, and troubleshooting).
+  Updated the technology stack, repository structure, testing notes, first-demo status
+  and roadmap: T4 completed and merged through PR #9, T5 current with live extraction,
+  CI and merge pending (T5).
 - Recorded the owner's live Uvicorn verification of the RMS API in `README.md` and
   `docs/runbook.md` sections 3.8 and 3.9:
   - small clean: health 200; docs pages reachable; 1,000 unique records over 10 stable

@@ -33,6 +33,8 @@ def test_allowlisted_fixtures(tmp_path: Path, profile: str, variant: str) -> Non
     )
     assert fixture.label == f"{profile}/{variant}"
     assert fixture.path == tmp_path / profile / variant / "rms" / "records.jsonl"
+    # The identity that /health reports comes from the same allowlisted values.
+    assert (fixture.profile, fixture.variant) == (profile, variant)
 
 
 def test_demo_profile_is_refused_not_substituted() -> None:

@@ -120,22 +120,22 @@ checksums are verified against the manifest after transfer.
 |---|---|---|---|
 | Python 3.12 | Generation, extraction, API and tests | Local WSL | Installed |
 | SQL | MySQL DDL and queries, Databricks reporting and reconciliation | Local WSL and Databricks | MySQL DDL and verification queries verified locally on MySQL 8.0.46 (T2) |
-| Pandas | CSV processing and tabular transformations | Local WSL | Installed; used in generator tests to read CSV fixtures (T3) |
+| Pandas | CSV processing and tabular transformations | Local WSL | Used in generator tests (T3) and to check EMS CSV files during extraction (T5) |
 | NumPy | Seeded numeric generation | Local WSL | Used for profile-wide allocations in the generator (T3) |
 | Faker | Deterministic synthetic data generation | Local WSL | Seeded `en_IN` employee names in the generator (T3) |
 | MySQL 8.0 | DMS source database | Local WSL | DMS schema created and verified (8.0.46) |
-| MySQL Connector/Python | MySQL connectivity from Python | Local WSL | Used by the integration tests and the DMS fixture loader; demo load verified locally (T3) |
+| MySQL Connector/Python | MySQL connectivity from Python | Local WSL | Used by the integration tests, the DMS fixture loader (demo load verified locally, T3; faulty small load into `document_management_small_db`, T5) and DMS extraction (live demo and small faulty runs verified locally, T5) |
 | SQLAlchemy | Database access layer for MySQL extraction | Local WSL | Installed |
 | FastAPI | Mock RMS REST API | Local WSL | RMS mock API implemented and verified locally (T4) |
 | Uvicorn, Pydantic | API server and response models | Local WSL | Used by the RMS API; live Uvicorn run verified on WSL (T4) |
-| Requests | Paginated API extraction | Local WSL | Installed |
-| PyArrow | Parquet export of database extracts | Local WSL | Installed, smoke-tested |
+| Requests | Paginated API extraction | Local WSL | Used by the RMS extractor (T5); live run against Uvicorn verified locally (10 pages, 0 retries) |
+| PyArrow | Parquet export of database extracts | Local WSL | Writes and verifies the DMS Parquet files (T5) |
 | python-dotenv | Loading local configuration from an ignored `.env` file | Local WSL | Installed |
 | PySpark | Distributed processing of Bronze, Silver and Gold | Databricks | Smoke-tested |
 | Databricks | Cloud compute, volumes and managed tables | Databricks | Smoke-tested |
 | Delta Lake | Bronze, Silver, Gold and audit tables | Databricks | Smoke-tested |
-| Pytest | Automated unit tests and opt-in MySQL integration tests | Local WSL | 289 unit tests; 39 opt-in MySQL integration tests (229 passed locally with them enabled in T3) |
-| HTTPX | API tests through FastAPI's test client | Local WSL | Used by the RMS API tests (T4) |
+| Pytest | Automated unit tests and opt-in MySQL integration tests | Local WSL | 554 unit tests and 39 opt-in MySQL integration tests; 593 passed locally with none skipped (T5) |
+| HTTPX | API tests through FastAPI's test client | Local WSL | Used by the RMS API tests (T4) and the in-process extraction tests (T5) |
 | Ruff | Linting and format checks | Local WSL | Configured in `pyproject.toml` |
 | Git and GitHub | Version control, feature branches and pull requests | Local WSL and GitHub | In use |
 | GitHub Actions | Pull request lint, format and test automation | GitHub | In use for pull requests and pushes to `main` |
@@ -230,6 +230,15 @@ document-data-pipeline/
 ├── docs/
 │   ├── ARCHITECTURE.md        # Design v2 project specification
 │   └── runbook.md             # Setup, verification, recovery and observed results
+├── ingestion/
+│   ├── __main__.py, cli.py    # python -m ingestion extract|verify
+│   ├── contracts.py           # Datasets, file names, fields and Parquet schemas
+│   ├── files.py               # EMS CSV and WMS JSON Lines: byte copies and checks
+│   ├── dms.py                 # Read-only MySQL snapshot to Parquet, in chunks
+│   ├── rms.py                 # Paginated RMS API client with bounded retries
+│   ├── batch.py               # Batch IDs, staging, checksums, manifest, publication
+│   ├── pipeline.py            # Demo and full extraction, source-profile checks
+│   └── verify.py              # Independent batch verification
 ├── tests/
 │   ├── integration/
 │   │   └── test_mysql_schema.py  # Opt-in MySQL schema and constraint tests
@@ -239,7 +248,9 @@ document-data-pipeline/
 │       ├── test_generator_demo.py, test_generator_small.py
 │       ├── test_generator_determinism.py, test_fault_injection.py
 │       ├── test_mysql_loader.py, test_data_generator_cli.py
-│       └── test_rms_api.py, test_rms_api_settings.py  # RMS API (TestClient)
+│       ├── test_rms_api.py, test_rms_api_settings.py  # RMS API (TestClient)
+│       ├── ingestion_support.py  # Fake MySQL, fake HTTP and in-process RMS API
+│       └── test_ingestion_*.py   # Extraction, sources, RMS client, verify, CLI
 ├── .env.example               # Secret-free configuration template
 ├── .gitignore                 # Excludes .venv, credentials, generated data, local settings
 ├── CHANGELOG.md               # Notable repository changes
@@ -258,11 +269,12 @@ Planned paths and contents. Each new directory will be created with its first us
 | Path | Planned contents |
 |---|---|
 | `docs/` | Data dictionary and demo evidence (in addition to the architecture and runbook) |
-| `ingestion/` | MySQL, API, CSV and JSON readers and the manifest writer |
 | `notebooks/` | Numbered Databricks Python notebook sources |
 | `sql/` | Reporting and reconciliation queries |
 | `tests/` | More unit tests and small synthetic fixtures as components are built |
-| `data/extracted/` | Batch exports (ignored by Git). `data/generated/` is already used by the generator and is also ignored |
+
+`data/generated/` (generator output) and `data/extracted/` (extraction batches) are
+created locally when the tools run. Both are ignored by Git.
 
 ## Getting Started
 
@@ -312,7 +324,7 @@ environment file tracked by Git.
 |---|---|---|---|
 | `MYSQL_HOST` | DMS MySQL host | `127.0.0.1` | No |
 | `MYSQL_PORT` | DMS MySQL port (1–65535) | `3306` | No |
-| `MYSQL_DATABASE` | DMS database name | `document_management_db` | No |
+| `MYSQL_DATABASE` | DMS database name. The loader accepts only `document_management_db` (any profile) or `document_management_small_db` (small profile only) | `document_management_db` | No |
 | `MYSQL_USER` | MySQL development user | `pipeline_user` | No |
 | `MYSQL_PASSWORD` | MySQL password | none | Yes, for database access |
 | `RECORDS_API_URL` | Base URL of the local RMS mock API | `http://127.0.0.1:8000` | No |
@@ -594,14 +606,32 @@ python -m data_generator.mysql_loader --profile small --dry-run
 python -m data_generator.mysql_loader --profile small
 ```
 
+**Isolated small-profile database.** The default database holds the four demo documents,
+which must stay. The loader therefore also accepts one more allowlisted local database,
+`document_management_small_db`, for the small profile only. It is selected with the
+existing `MYSQL_DATABASE` variable. A value set on the command line overrides `.env`
+without changing it:
+
+```bash
+MYSQL_DATABASE=document_management_small_db python -m data_generator.mysql_loader --profile small --dry-run
+```
+
+- Any other database name is refused, and so are the demo and scale profiles in that
+  database.
+- The loopback-host rule, the `SELECT DATABASE()` identity check and the mixed-profile
+  protection apply to both databases.
+
+Creating the database and its grants is a manual administrator step; see runbook section
+2.6.1.
+
 ## RMS Mock API
 
-**Status (T4): implementation and local verification complete (99 in-process API tests
-and a live Uvicorn check on WSL); GitHub CI and merge pending.** Full steps and results
-are in the [runbook](docs/runbook.md#3-rms-mock-api-t4).
+**Status (T4): completed and merged through pull request #9** (99 in-process API tests
+and a live Uvicorn check on WSL). Full steps and results are in the
+[runbook](docs/runbook.md#3-rms-mock-api-t4).
 
 The fictional Records Management System (RMS) is a small FastAPI service. It stands in
-for an independent upstream system that the T5 extractor will read over local HTTP. It
+for an independent upstream system that the T5 extractor reads over local HTTP. It
 serves one immutable snapshot of a generated records file and has no database access.
 
 **Start and stop** (from the project root, with the virtual environment active; stop with
@@ -629,7 +659,7 @@ fixture first (see [Synthetic Data Generator](#synthetic-data-generator)).
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /health` | `{"status": "ok"}` when the fixture is loaded; HTTP 503 otherwise |
+| `GET /health` | `{"status": "ok", "profile": "small", "variant": "clean"}` when the fixture is loaded; HTTP 503 otherwise. `profile` and `variant` were added in T5 so the extractor can confirm the fixture |
 | `GET /api/records` | One page of records, with optional timestamp filters |
 | `GET /api/records/{document_id}` | The record for one DMS `document_id`; 404 if none |
 | `GET /docs`, `GET /redoc`, `GET /openapi.json` | Swagger UI, ReDoc and the OpenAPI schema |
@@ -668,10 +698,10 @@ A page beyond the last returns `"items": []` and `"next_page": null`.
 it. A missing or structurally unusable fixture (invalid JSON, missing fields, a bad
 `last_updated` or a duplicate `record_id`) makes `/health` return 503.
 
-**Left to the T5 extractor:** retries with bounded backoff for timeouts, HTTP 429 and
-transient 5xx responses; `Retry-After`; detecting repeated pages, changed totals and
-incomplete extractions; and batch manifests. The mock API does not simulate those
-failures.
+**Handled by the T5 extractor, not the API:** retries with bounded backoff for timeouts,
+HTTP 429 and transient 5xx responses; `Retry-After`; detecting repeated pages, changed
+totals and incomplete extractions; and batch manifests (see
+[Data Extraction](#data-extraction)). The mock API does not simulate those failures.
 
 **Live verification (owner, WSL, Uvicorn on `127.0.0.1:8000`):**
 
@@ -685,6 +715,139 @@ failures.
   - DOC000007 kept the invalid date `2027-02-30`.
   - DOC000010 returned 404 and the orphan registration DOC001001 returned 200.
   - DOC000014 returned `ARCHIVED`, and the total stayed at 1,000.
+
+## Data Extraction
+
+**Status (T5): implementation and local verification complete; GitHub Actions and merge
+pending.** Full steps and results are in the
+[runbook](docs/runbook.md#4-data-extraction-t5).
+
+**Live verification by the owner (WSL, local MySQL, Uvicorn):**
+
+| Batch | Source database | Records | Result |
+|---|---|---|---|
+| `demo-live-001` | `document_management_db` | departments 2, employees 3, documents 4 | All 3 files verified |
+| `small-faulty-live-001` | `document_management_small_db` | 10 / 100 / 1,000 / 2,499 versions / 1,000 records / 5,001 activities (9,610 in total) | All 6 files verified |
+
+- **Demo batch:** a repeated batch ID and a corrupted temporary copy of a CSV were both
+  rejected, and the original batch stayed intact.
+- **Small batch:** the owner used `--chunk-size 500` and `--page-size 100`. RMS took 10
+  pages of 100 records with no retries.
+  - The SHA-256 checksums and record counts matched the manifest.
+  - The RMS/DMS overlap was 99.9%, consistent with the injected faults.
+- **Database:** the demo database was preserved.
+- **Not run:** no clean small run, scale extraction or Databricks step.
+
+`python -m ingestion` reads the four source systems and writes one immutable batch to
+`data/extracted/<batch_id>/`, with `manifest.json` written last (architecture section 15).
+Nothing is uploaded to Databricks.
+
+| Dataset | Source and access | Batch file | Demo | Full |
+|---|---|---|---|---|
+| departments | EMS CSV drop, copied byte for byte and checked with pandas | `departments.csv` | Yes | Yes |
+| employees | EMS CSV drop, copied byte for byte and checked with pandas | `employees.csv` | Yes | Yes |
+| documents | DMS MySQL, read-only `SELECT` in chunks | `documents.parquet` | Yes | Yes |
+| document_versions | DMS MySQL, same snapshot as documents | `document_versions.parquet` | No | Yes |
+| records | RMS API, every page of `GET /api/records` | `records.jsonl` | No | Yes |
+| document_activities | WMS JSON Lines drop, copied byte for byte | `document_activities.jsonl` | No | Yes |
+
+The EMS and WMS drops are read from `<source-dir>/<profile>/<variant>/` (default
+`data/generated/`). DMS and RMS come only from the running database and API. Generated
+DMS and RMS files are never used in their place.
+
+**Commands** (project root, virtual environment active):
+
+```bash
+python -m ingestion extract --profile demo                    # 3 inputs
+python -m ingestion extract --profile small                   # 6 inputs, clean
+python -m ingestion extract --profile small --variant faulty  # 6 inputs, faulty
+python -m ingestion verify --batch-id <batch_id>
+python -m ingestion extract --help
+```
+
+| `extract` option | Default | Meaning |
+|---|---|---|
+| `--profile` | required | `demo`, `small` or `scale` |
+| `--variant` | `clean` | `clean` or `faulty`; demo accepts only `clean` |
+| `--batch-id` | `<profile>[-<variant>]-<UTC time>` | 1–64 letters, digits, `-` or `_`; never reused |
+| `--output-dir` | `data/extracted` | Parent folder of batch folders |
+| `--source-dir` | `data/generated` | Parent folder of the EMS and WMS drops |
+| `--chunk-size` | 1000 | MySQL rows per fetch and Parquet row group; CSV rows per check |
+| `--page-size` | 1000 | RMS records per page, 1 to 1000 |
+
+`extract` reads the MySQL settings and, in full mode, `RECORDS_API_URL` through
+`config.settings`, and stops before connecting if one is missing. A live small-profile
+extraction reads the isolated database, for example
+`MYSQL_DATABASE=document_management_small_db python -m ingestion extract --profile small`.
+The extractor only runs `SELECT`, so it works with either database unchanged. `verify` needs no
+configuration, database or API, and exits with code 1 when a batch fails.
+
+**Manifest** (demo batch built from the synthetic demo fixture during development,
+through a fake MySQL connection):
+
+```json
+{
+  "schema_version": 1,
+  "batch_id": "demo-20270101T101500Z",
+  "run_id": "c78d09e9f45c4bf2999577f41b018c8a",
+  "profile": "demo",
+  "mode": "demo",
+  "variant": "clean",
+  "as_of_utc": "2027-01-01T10:15:00Z",
+  "files": [
+    {"dataset": "departments", "file": "departments.csv", "source_system": "EMS",
+     "bytes": 301, "row_count": 2, "sha256": "0792e5b1fcccbde6...0cff1569"},
+    {"dataset": "employees", "file": "employees.csv", "source_system": "EMS",
+     "bytes": 418, "row_count": 3, "sha256": "9ed83b7b433bdb99...57f7e8b0"},
+    {"dataset": "documents", "file": "documents.parquet", "source_system": "DMS",
+     "bytes": 3998, "row_count": 4, "sha256": "84b7c651463e5d95...d8351c89"}
+  ]
+}
+```
+
+Checksums are shortened here; the manifest holds all 64 hexadecimal characters. It holds
+no credentials, absolute paths, generator summaries or expected answers.
+
+**Safety rules:**
+
+- **Publication:** each attempt gets a new `run_id` and writes to a hidden staging
+  folder. The batch becomes visible under its `batch_id` only after every file is
+  written, the manifest is written last and the staged batch passes verification. A
+  failed attempt deletes its staging folder, and an existing batch is never overwritten.
+- **DMS:** both tables are read in one read-only, consistent-snapshot transaction, with
+  fixed column lists and `ORDER BY` the primary key. Types follow the DDL, timestamps
+  keep microseconds and are labelled UTC, and nulls stay null.
+- **RMS:**
+  - Timeouts, HTTP 429 and 500/502/503/504 are retried at most three times (after 1 s,
+    2 s and 4 s), and `Retry-After` is honoured.
+  - Repeated or overlapping pages, missing keys, changed totals, an invalid `next_page`
+    and incomplete counts stop the extraction.
+  - Records are written as received, so faults such as `2027-02-30` reach Silver
+    unchanged.
+- **Source-profile verification:** these checks are deterministic and run before any
+  source is read:
+
+  | Source | Check |
+  |---|---|
+  | EMS and WMS | Files are read from `<profile>/<variant>/` |
+  | DMS | `MYSQL_DATABASE` must be the database bound to the profile, and MySQL must confirm it with `SELECT DATABASE()` |
+  | RMS | `/health` must report exactly the requested profile and variant |
+
+  The database bindings are:
+
+  | Profile | `MYSQL_DATABASE` |
+  |---|---|
+  | demo | `document_management_db` |
+  | small | `document_management_small_db` |
+  | scale | `document_management_db` |
+
+  So the four demo documents can never enter a small batch.
+- **Cross-source overlap is informational:** for example, how many RMS `document_id`
+  values exist in DMS. It is printed in the summary and never blocks a batch.
+  Legitimate faults such as orphan records or missing registrations lower it by design,
+  and Silver reports them.
+- **Errors:** messages name the dataset, page or line but never a password, the API URL,
+  source content or absolute paths.
 
 ## Testing and Code Quality
 
@@ -711,7 +874,9 @@ workspace, network access, real `.env` file or real credentials, and they guard 
 reading a local `.env` by accident.
 
 The generator tests write only to pytest temporary folders, and the loader tests use an
-in-memory fake database, so neither needs MySQL or credentials.
+in-memory fake database, so neither needs MySQL or credentials. The extraction tests use
+a fake MySQL connection, scripted HTTP responses and the real RMS API called in-process,
+so they need no database, running server or network either.
 
 The MySQL integration tests in `tests/integration/` are skipped unless
 `RUN_MYSQL_INTEGRATION=1` is set, so `python -m pytest` reports them as skipped, not
@@ -750,8 +915,10 @@ shows the latest result on `main`.
 ## First Working Demonstration
 
 **Planned acceptance criteria. The demo has not been run yet.** Its source fixture and
-expected results are generated by `python -m data_generator --profile demo` (T3); the
-pipeline that processes them has not been built.
+expected results are generated by `python -m data_generator --profile demo` (T3), and
+its three-input batch is produced by `python -m ingestion extract --profile demo` (T5;
+live batch `demo-live-001` verified locally with 2 / 3 / 4 records). Manual upload and
+the Bronze, Silver and Gold layers have not been built.
 
 The first demo uses three source datasets (`departments` and `employees` from EMS CSV,
 `documents` from DMS MySQL). It runs a small deterministic fixture through manual upload
@@ -797,8 +964,9 @@ Expected results:
 | T1.6 | GitHub Actions for pull request checks | Completed |
 | T2 | MySQL DMS schema: DDL, verification queries and opt-in integration tests | Completed (merged, PR #7) |
 | T3 | Deterministic synthetic data generator and linked fixtures | Completed (merged, PR #8) |
-| T4 | Mock RMS FastAPI: pagination, timestamp filters, document lookup | Current: implementation and local verification complete; GitHub CI and merge pending |
-| T5–T6 | Extraction with manifests and Bronze loads | Planned |
+| T4 | Mock RMS FastAPI: pagination, timestamp filters, document lookup | Completed (merged, PR #9) |
+| T5 | Source extraction, batch manifests and independent verification | Current: implementation and local verification complete; GitHub Actions and merge pending |
+| T6 | Bronze loads | Planned |
 | T7–T10 | Silver, data quality, reconciliation and Gold reports | Planned |
 | T11–T14 | Incremental runs, failure recovery, measured optimization and reproducible demo guide | Planned |
 

@@ -134,11 +134,19 @@ class RecordsPage(BaseModel):
 
 class HealthResponse(BaseModel):
     status: Literal["ok"]
+    profile: str | None = Field(
+        description="Generator profile of the served fixture, e.g. small"
+    )
+    variant: str | None = Field(
+        description="Variant of the served fixture: clean or faulty"
+    )
 
 
 class UnavailableResponse(BaseModel):
     status: Literal["unavailable"] = "unavailable"
     detail: str
+    profile: str | None = None
+    variant: str | None = None
 
 
 class ErrorResponse(BaseModel):

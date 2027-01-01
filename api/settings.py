@@ -39,6 +39,10 @@ class RmsFixture:
 
     label: str  # shown in logs, e.g. "small/clean"; never a path
     path: Path
+    # Reported by /health so that a client can confirm which fixture it reads.
+    # None when a test builds a fixture without an identity.
+    profile: str | None = None
+    variant: str | None = None
 
 
 def get_rms_fixture(environ: Mapping[str, str] | None = None) -> RmsFixture:
@@ -65,4 +69,6 @@ def get_rms_fixture(environ: Mapping[str, str] | None = None) -> RmsFixture:
     return RmsFixture(
         label=f"{profile}/{variant}",
         path=data_dir / profile / variant / RECORDS_FILE,
+        profile=profile,
+        variant=variant,
     )

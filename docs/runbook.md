@@ -4,9 +4,9 @@ How to set up, verify and recover each part of the pipeline, with the results ac
 observed. Architecture section 23 requires MySQL and Delta to be tested separately and
 their real results recorded here.
 
-**Current scope:** the local DMS MySQL schema (T2), the synthetic data generator (T3)
-and the RMS mock API (T4). Later tasks (extraction and the Databricks layers) will add
-their own sections. Nothing in this runbook has been run on Databricks.
+**Current scope:** the local DMS MySQL schema (T2), the synthetic data generator (T3),
+the RMS mock API (T4) and source extraction into verified batches (T5). Later tasks (the
+Databricks layers) will add their own sections. Nothing in this runbook has been run on Databricks.
 
 ## 1. DMS MySQL schema (T2)
 
@@ -432,7 +432,14 @@ Options:
 
 The loader:
 
-1. Refuses a non-loopback host or a database other than `document_management_db`.
+1. Refuses a non-loopback host, or a database outside the allowlist:
+
+   | `MYSQL_DATABASE` | Profiles it accepts |
+   |---|---|
+   | `document_management_db` (default) | demo, small, scale |
+   | `document_management_small_db` | small only |
+
+   After connecting, `SELECT DATABASE()` must return the configured name.
 2. Checks that `generation_summary.json` names the requested profile, and that the DMS
    files match their recorded SHA-256 checksums.
 3. Opens one transaction with autocommit disabled. It loads `documents` first, then
@@ -454,6 +461,68 @@ Reloading the identical fixture must report `inserted=0` with every row `unchang
 The MySQL database holds one fixture at a time. To switch fixtures, someone has to decide
 explicitly and remove the rows by hand (versions before documents). The loader never does
 that itself.
+
+#### 2.6.1 Isolated small-profile database
+
+`document_management_db` holds the four demo documents, and they must not be changed or
+removed. The small fixture therefore goes into a second, allowlisted database that
+accepts only the small profile. Nothing in the repository creates it. These steps are
+manual, run once by the owner.
+
+**1. As a MySQL administrator** (for example `sudo mysql` or `mysql -u root -p`), check
+the account's host part, then create the database and grant only what is needed:
+
+```sql
+SELECT user, host FROM mysql.user WHERE user = 'pipeline_user';
+
+CREATE DATABASE document_management_small_db
+  CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+
+-- Use the host part returned above if it is not 'localhost'.
+GRANT CREATE, REFERENCES, SELECT, INSERT
+  ON document_management_small_db.* TO 'pipeline_user'@'localhost';
+
+SHOW GRANTS FOR 'pipeline_user'@'localhost';
+```
+
+| Privilege | Needed for |
+|---|---|
+| `CREATE` | `001` and `002`: the two tables and their indexes |
+| `REFERENCES` | `002`: the foreign key to `documents` |
+| `SELECT` | `003`, the loader's row classification and extraction |
+| `INSERT` | The loader |
+
+- No `DROP`, `DELETE`, `UPDATE`, `ALTER`, `INDEX` or global privilege is granted.
+- `CREATE DATABASE` without `IF NOT EXISTS` stops with error 1007 if the database
+  already exists, so an existing database is never silently reused.
+- After the tables exist, the owner may revoke the DDL privileges:
+  `REVOKE CREATE, REFERENCES ON document_management_small_db.* FROM 'pipeline_user'@'localhost';`
+
+**2. As `pipeline_user`**, create and check the schema in the new database:
+
+```bash
+mysql -h 127.0.0.1 -P 3306 -u pipeline_user -p document_management_small_db < database/001_create_documents.sql
+mysql -h 127.0.0.1 -P 3306 -u pipeline_user -p document_management_small_db < database/002_create_document_versions.sql
+mysql -h 127.0.0.1 -P 3306 -u pipeline_user -p document_management_small_db < database/003_verify_schema.sql
+```
+
+`003` section 1 reports `OK` for both approved databases, `document_management_db` and
+`document_management_small_db`, and `UNEXPECTED DATABASE` for any other. The remaining
+sections apply unchanged.
+
+**3. Load one variant of the small fixture.** The variable on the command line overrides
+`.env` without changing it:
+
+```bash
+MYSQL_DATABASE=document_management_small_db .venv/bin/python -m data_generator.mysql_loader --profile small --dry-run
+MYSQL_DATABASE=document_management_small_db .venv/bin/python -m data_generator.mysql_loader --profile small
+```
+
+The database holds one variant at a time. Loading `--variant faulty` after `clean` is
+refused and rolled back, because the owner rows differ. Choose the variant to keep
+before loading. Demo and scale loads into this database are refused before connecting.
+
+The opt-in integration tests (1.7) still run only against `document_management_db`.
 
 After loading, run `003_verify_schema.sql` (section 1.6) to see the exact row counts.
 Then rerun `001` and `002` and compare the counts. This was done with the demo fixture
@@ -484,6 +553,18 @@ kept out of Git.
 
 The two scale timings are repeated runs of unchanged code, not an optimization. No scale
 data was loaded into MySQL, and no fault-injected scale run is recorded here.
+
+#### Owner's isolated small-profile database (T5)
+
+| Check | Result |
+|---|---|
+| `document_management_small_db` created (2.6.1) | Created as a separate database |
+| Original `document_management_db` | Preserved: the demo rows were not changed or removed |
+| Faulty small-profile load into `document_management_small_db` | Committed successfully |
+| Repeated dry run of the same load | 0 new inserts and 0 conflicts |
+
+Only the faulty variant is loaded in the small database, so it holds one variant, as
+2.6.1 requires.
 
 #### Development session (temporary folders)
 
@@ -555,7 +636,7 @@ local HTTP (architecture sections 2 and 14). It serves one generated records fil
 immutable snapshot. It does not connect to MySQL, reads no `.env` and needs no
 credentials.
 
-The future T5 extractor is responsible for client-side behaviour. The API does not
+The T5 extractor (section 4) is responsible for client-side behaviour. The API does not
 simulate any of these failures:
 
 - Retrying timeouts, HTTP 429 and transient 5xx responses at most three times with
@@ -601,7 +682,7 @@ service, and it must never be exposed publicly (section 15).
 
 | URL | Result |
 |---|---|
-| `http://127.0.0.1:8000/health` | 200 `{"status": "ok"}`, or 503 `{"status": "unavailable", "detail": ...}` |
+| `http://127.0.0.1:8000/health` | 200 `{"status": "ok", "profile": "small", "variant": "clean"}`, or 503 `{"status": "unavailable", "detail": ..., "profile": ..., "variant": ...}`. `profile` and `variant` were added in T5 (4.7) |
 | `http://127.0.0.1:8000/api/records` | One page: `items`, `page`, `limit`, `total`, `next_page` |
 | `http://127.0.0.1:8000/api/records/{document_id}` | One record by DMS `document_id` |
 | `http://127.0.0.1:8000/docs` | Swagger UI |
@@ -693,7 +774,7 @@ Run from the project root. Use two terminals: one for the server, one for the re
 2. Terminal 2:
 
    ```bash
-   curl -i http://127.0.0.1:8000/health                                   # 200 {"status":"ok"}
+   curl -i http://127.0.0.1:8000/health                                   # 200, "status":"ok" (T5 adds profile and variant)
    curl "http://127.0.0.1:8000/api/records?page=1&limit=100"               # first page, next_page 2
    curl "http://127.0.0.1:8000/api/records?page=10&limit=100"              # last page, next_page null
    curl -i "http://127.0.0.1:8000/api/records?page=0"                      # 422
@@ -761,7 +842,7 @@ All live checks on both fixtures passed.
 | In-process, scale/clean | Startup load about 3.2 s; one 1,000-record page about 15 ms; peak process memory about 138 MB |
 
 The scale figures are single in-process measurements, not benchmarks. The scale fixture
-was not served through a live Uvicorn server. GitHub CI and the merge are still pending.
+was not served through a live Uvicorn server. T4 was merged through pull request #9.
 
 ### 3.10 Troubleshooting
 
@@ -772,3 +853,464 @@ was not served through a live Uvicorn server. GitHub CI and the merge are still 
 | `/health` returns 503 | The fixture is missing or malformed. Check the server log line `RMS fixture ... unavailable: ...`, then generate the profile (2.2) and restart |
 | 422 on a timestamp | Add `Z` or `+00:00` and a time part, and URL-encode `+` as `%2B` |
 | Data looks stale after regenerating | The snapshot is loaded once. Restart the server |
+
+## 4. Data extraction (T5)
+
+### 4.1 Purpose and boundaries
+
+`python -m ingestion` reads the four source systems and writes one immutable batch per
+delivery to `data/extracted/<batch_id>/` (architecture sections 4 and 15). It is a local
+WSL step only.
+
+What extraction does not do:
+
+- It changes no source system and applies no Silver rules.
+- It uploads nothing to Databricks. The batch is the handoff for the manual transfer
+  (4.11) and for the future Bronze load (T6).
+
+**Status:**
+
+- Implementation and local verification are complete.
+- The owner extracted and verified a live demo batch and a live faulty small batch on
+  WSL (4.10).
+- GitHub Actions and the merge are pending.
+- No scale extraction and no Databricks step have been performed.
+
+### 4.2 Source mapping
+
+| Dataset | System | Access | Batch file | Demo | Full |
+|---|---|---|---|---|---|
+| departments | EMS | CSV drop `ems/departments.csv`, copied byte for byte | `departments.csv` | Yes | Yes |
+| employees | EMS | CSV drop `ems/employees.csv`, copied byte for byte | `employees.csv` | Yes | Yes |
+| documents | DMS | MySQL `documents`, read-only | `documents.parquet` | Yes | Yes |
+| document_versions | DMS | MySQL `document_versions`, same snapshot | `document_versions.parquet` | No | Yes |
+| records | RMS | `GET /api/records`, every page | `records.jsonl` | No | Yes |
+| document_activities | WMS | JSON Lines drop `wms/document_activities.jsonl`, copied byte for byte | `document_activities.jsonl` | No | Yes |
+
+The drops are read from `<source-dir>/<profile>/<variant>/`, by default
+`data/generated/<profile>/<variant>/` as written by the generator. DMS rows come only
+from MySQL and RMS records only from the API. The generator's `dms/*.jsonl` and
+`rms/records.jsonl` files are never read by the extractor.
+
+How each source is handled:
+
+- **EMS CSV:**
+  - The file is copied unchanged and hashed while it is copied.
+  - pandas then reads the copy as text with no null conversion. It checks the header
+    against the contract and counts records; quoted fields that span lines count as one
+    record.
+  - The csv module checks that every record has the header's field count, because pandas
+    pads short rows silently.
+  - A UTF-8 byte order mark, invalid UTF-8 or a wrong header stops the extraction.
+  - Leading zeroes, empty (null) fields and the original quoting are preserved, because
+    the bytes are not rewritten.
+- **DMS MySQL:**
+  - One `READ ONLY` transaction `WITH CONSISTENT SNAPSHOT` at `REPEATABLE READ` covers
+    both tables. It is rolled back at the end, because nothing is ever written.
+  - Queries are fixed: an allowlisted table, an explicit column list and `ORDER BY` the
+    primary key.
+  - Rows are fetched `--chunk-size` at a time from an unbuffered cursor, and each chunk
+    becomes one Parquet row group, so memory stays bounded.
+  - Parquet types follow the DDL:
+
+    | MySQL | Parquet |
+    |---|---|
+    | VARCHAR, TEXT | string |
+    | INT | int32 |
+    | BIGINT | int64 |
+    | DATE | date32 |
+    | DATETIME(6) | `timestamp[us, tz=UTC]` |
+
+    Values are not shifted: DATETIME already holds UTC.
+  - NULL stays null. A NULL in a NOT NULL column, or a value of the wrong type, stops
+    the extraction.
+- **RMS API:** see 4.7. Items are written as received, one compact JSON object per line.
+  Values, spellings and key order are unchanged, so faults such as
+  `retention_end_date: "2027-02-30"` and `legal_hold: "yes"` reach Silver.
+- **WMS JSON Lines:**
+  - The file is copied line by line, unchanged.
+  - Each line must be one UTF-8 JSON object. A blank line, an array or invalid JSON stops
+    the extraction with the line number.
+  - Nested `details`, the duplicated event and unknown fields are preserved.
+
+### 4.3 Prerequisites
+
+| Mode | Needs |
+|---|---|
+| Demo (`--profile demo`) | The demo fixture in `data/generated/demo/` (2.2); MySQL holding the four demo documents (2.6); `MYSQL_PASSWORD` in the environment or `.env` |
+| Full (`--profile small` or `scale`) | The profile's fixture in `data/generated/<profile>/` (generated with `--inject-faults` for `--variant faulty`); the profile's bound database (4.7) holding **the same variant**, selected with `MYSQL_DATABASE` (small: `document_management_small_db`, 2.6.1); the RMS API running with the same `RMS_PROFILE` and `RMS_VARIANT` (3.3), which extraction checks through `/health`; `RECORDS_API_URL` if the API is not on `http://127.0.0.1:8000` |
+
+Demo extraction needs no RMS API, WMS file or `document_versions` rows.
+
+### 4.4 Commands
+
+```bash
+python -m ingestion extract --profile demo
+python -m ingestion extract --profile small
+python -m ingestion extract --profile small --variant faulty
+python -m ingestion extract --profile scale --chunk-size 5000 --page-size 1000
+python -m ingestion extract --profile demo --batch-id demo-001 --output-dir /tmp/batches
+python -m ingestion verify --batch-id demo-001 --output-dir /tmp/batches
+python -m ingestion --help
+python -m ingestion extract --help
+python -m ingestion verify --help
+```
+
+| Option | Default | Notes |
+|---|---|---|
+| `--profile` | required | `demo` (3 inputs), `small` or `scale` (6 inputs) |
+| `--variant` | `clean` | `clean` or `faulty`; `--profile demo --variant faulty` is refused with exit code 2 |
+| `--batch-id` | `demo-<UTC>` or `<profile>-<variant>-<UTC>`, for example `small-faulty-20270101T101500Z` | 1–64 letters, digits, `-` or `_`, starting with a letter or digit |
+| `--output-dir` | `data/extracted` | Also used by `verify` |
+| `--source-dir` | `data/generated` | Parent of the EMS and WMS drops |
+| `--chunk-size` | 1000 | 1 to 100,000 |
+| `--page-size` | 1000 | 1 to 1000 |
+
+**Exit codes:**
+
+- `0`: published and verified.
+- `1`: extraction or verification failed, or a configuration value is missing (checked
+  before any connection).
+- `2`: invalid arguments or an unsafe batch ID.
+
+A successful extraction prints:
+
+- the batch ID and mode, for example `demo (3 inputs)` or `full (6 inputs)`
+- the profile, variant, `as_of_utc` and `run_id`
+- one line per dataset: source system, rows, bytes and full SHA-256
+- the number of RMS pages and retries
+- the cross-source overlap figures (informational, 4.7)
+- `Verification: PASSED (<n> files)`
+
+### 4.5 Batch layout and manifest
+
+```text
+data/extracted/
+├── demo-20270101T101500Z/
+│   ├── departments.csv
+│   ├── employees.csv
+│   ├── documents.parquet
+│   └── manifest.json                  # written last
+└── small-faulty-20270101T101500Z/
+    ├── departments.csv
+    ├── employees.csv
+    ├── documents.parquet
+    ├── document_versions.parquet
+    ├── records.jsonl
+    ├── document_activities.jsonl
+    └── manifest.json                  # written last
+```
+
+While an attempt runs, its files are in `data/extracted/.staging/<batch_id>.<run_id>/`.
+That folder is removed when the attempt publishes or fails.
+
+| Manifest field | Meaning |
+|---|---|
+| `schema_version` | `1` |
+| `batch_id` | The immutable delivery ID; equals the folder name |
+| `run_id` | A new 32-character hexadecimal ID for every attempt |
+| `profile`, `mode` | `demo`/`demo`, or `small`/`full` and `scale`/`full` |
+| `variant` | `clean` or `faulty` (demo: `clean`) |
+| `as_of_utc` | Start of the extraction, UTC, e.g. `2027-01-01T10:15:00Z` |
+| `files` | One entry per dataset, in dependency order |
+| `files[].dataset`, `file`, `source_system` | Dataset name, fixed file name in the batch folder, and `EMS`, `DMS`, `RMS` or `WMS` |
+| `files[].bytes`, `row_count`, `sha256` | Size, records counted during extraction, and SHA-256 of the file's bytes |
+
+The manifest never holds credentials, host names, absolute paths, the generator's
+`generation_summary.json` or expected answers. The demo manifest never lists the three
+full-mode datasets, so it cannot be mistaken for a six-input run (architecture
+section 8).
+
+### 4.6 Verification
+
+`python -m ingestion verify --batch-id <batch_id>` uses only the batch folder, so it
+also works on a copied batch. It checks, in order:
+
+1. **Manifest structure:**
+   - exact top-level keys
+   - schema version
+   - `batch_id` matching the folder
+   - run ID format
+   - profile and mode agreeing
+   - a valid variant
+   - a UTC `as_of_utc`
+2. **Dataset list:**
+   - every dataset the mode requires is listed
+   - no dataset is listed twice
+   - nothing unexpected is listed, such as `records` in a demo batch
+   - each entry has exactly six keys and the fixed file name (`../x`, `/etc/x` and `a/b`
+     are refused)
+   - the correct source system
+   - non-negative integer sizes and counts
+   - a 64-character lowercase SHA-256
+3. **Files:**
+   - each file exists as a regular file, not a link, with the recorded size
+   - no unlisted file is present
+4. **SHA-256** of the original bytes, **before** anything is parsed.
+5. **Independent counts:**
+   - CSV with Python's csv module (header excluded, blank lines skipped, quoted line
+     breaks handled)
+   - JSON Lines as one object per line
+   - Parquet from the file metadata, after checking the schema against the contract
+
+Every problem is listed. Any problem gives `Verification: FAILED` and exit code 1.
+Extraction runs the same verification on the staged batch before publishing, and again
+on the published batch.
+
+### 4.7 Failure handling
+
+| Situation | Behaviour |
+|---|---|
+| Missing configuration value | Stops before connecting; names the key, never the value |
+| Missing EMS or WMS drop | Stops before connecting |
+| Batch ID already published | Refused; the existing batch is not touched. Choose a new `--batch-id` |
+| Unsafe batch ID | Refused before any work |
+| RMS timeout, 429, 500, 502, 503, 504 | Retried at most 3 times after 1 s, 2 s and 4 s. `Retry-After` (seconds or HTTP date) is honoured as a minimum; more than 60 s fails instead of waiting |
+| Other HTTP status (including redirects) or a connection error | Fails at once |
+| Page with missing keys, wrong `page` or `limit`, changed `total`, invalid `next_page`, a record seen on an earlier page, a short page with a `next_page`, or a final count different from `total` | Fails; partial records are discarded |
+| MySQL error | `MySQL error <errno>: <message>`; no settings are printed |
+| A dataset with zero records | Fails: an empty full snapshot is not published (architecture section 19) |
+| `MYSQL_DATABASE` not bound to the profile | Refused before any connection (below) |
+| Connected database differs from `MYSQL_DATABASE` | Refused after `SELECT DATABASE()`, before any table is read |
+| RMS API serves another profile or variant, or reports none | Refused before MySQL is contacted (below) |
+
+**Source-profile verification.** The checks are deterministic, run before any source is
+read, and never depend on data quality.
+
+| Source | Check |
+|---|---|
+| EMS, WMS | The drop folder is `<source-dir>/<profile>/<variant>/` |
+| DMS | `MYSQL_DATABASE` must be the profile's bound database, and the server must confirm it with `SELECT DATABASE()` |
+| RMS | `GET /health` must report `"profile"` and `"variant"` equal to `--profile` and `--variant`. Restart the API with matching `RMS_PROFILE` and `RMS_VARIANT` otherwise |
+
+| Profile | Bound database |
+|---|---|
+| demo | `document_management_db` |
+| small | `document_management_small_db` |
+| scale | `document_management_db` (shared with demo; the loader lets it hold one profile at a time) |
+
+**Cross-source overlap (informational).** After extraction, the summary prints how many
+keys of one source are found in another. The figures never block a batch, because
+legitimate faults lower them by design: the faulty small fixture shows 999/1000 for RMS
+records in DMS and for DMS documents with a record.
+
+| Measure | Mode |
+|---|---|
+| DMS documents whose `department_id` is in EMS departments | Both |
+| DMS documents whose `owner_id` (when not null) is in EMS employees | Both |
+| RMS records whose `document_id` is in DMS documents | Full |
+| DMS documents with an RMS record | Full |
+| WMS activity documents that are in DMS documents | Full |
+
+**Remaining limits, which stay operator rules:**
+
+- **The variant in MySQL:** the database does not record whether it holds clean or
+  faulty rows. A clean database extracted with `--variant faulty` is therefore not
+  detected.
+- **Demo versus scale:** both use the default database, so extraction cannot tell which
+  of the two it holds. The empty-versions rule stops a demo database from passing as
+  scale today.
+
+Keep MySQL, `RMS_VARIANT` and `--variant` in step.
+
+A failed attempt deletes its staging folder. No manifest and no batch folder appear, and
+earlier batches are unchanged.
+
+### 4.8 Tests
+
+```bash
+python -m pytest tests/unit/test_ingestion_extract.py tests/unit/test_ingestion_sources.py \
+  tests/unit/test_ingestion_rms.py tests/unit/test_ingestion_verify.py \
+  tests/unit/test_ingestion_cli.py -v
+```
+
+| File | Covers |
+|---|---|
+| `test_ingestion_extract.py` | Demo and full batches end to end: exact files and counts, byte-identical drops, Parquet types, faults preserved, refusal to mix demo MySQL data with small sources, duplicate batch IDs, unsafe IDs, cleanup after failure, chunking |
+| `test_ingestion_sources.py` | DMS SQL, read-only snapshot, types, nulls, microseconds, chunks and contract violations; CSV multiline quoting, leading zeroes, BOM and ragged rows; JSON Lines nesting, duplicates and structure errors |
+| `test_ingestion_rms.py` | Pagination, final page, timeouts, 429 and 5xx retries, `Retry-After`, non-retryable errors, missing keys, changed totals, repeated and overlapping pages, incomplete counts, sanitized errors |
+| `test_ingestion_verify.py` | Valid batches, missing and corrupted files, wrong sizes, checksums and counts, schema changes, unexpected and duplicate entries, unsafe names, manifest header errors |
+| `test_ingestion_cli.py` | Help, argument validation, summaries, exit codes, configuration errors before connecting, credential-free MySQL and RMS errors, profile and database mismatches |
+
+Source-profile verification is covered in `test_ingestion_extract.py`, with unbound
+databases, a misrouted connection, API fixture mismatches, and overlap that is reported
+but never enforced. It is also covered in `test_ingestion_rms.py` (`check_fixture`) and
+`test_ingestion_sources.py` (`SELECT DATABASE()`). `test_verify_schema_sql.py` checks
+that `003_verify_schema.sql` approves exactly the two databases and stays read-only.
+
+How the sources are simulated:
+
+- **MySQL** is a fake connection holding the rows of a fixture generated in a temporary
+  folder.
+- **The RMS API** is the real FastAPI application, reached through a Requests adapter
+  that calls it in-process with `TestClient`.
+- **The RMS client tests** use scripted responses.
+
+No test reads `.env`, contacts MySQL, starts Uvicorn or uses the network, so they run in
+GitHub Actions. **They do not prove a live extraction** (4.9).
+
+### 4.9 Live verification (owner)
+
+The owner ran the demo steps and the faulty small run below. The results are in 4.10.
+The refusal check and the clean small run are documented procedures; no result is
+recorded for them.
+
+**Demo extraction** against the local MySQL database, which holds the four demo
+documents:
+
+```bash
+ls data/generated/demo/clean/ems                 # departments.csv, employees.csv
+python -m ingestion extract --profile demo --batch-id demo-live-001
+python -m ingestion verify --batch-id demo-live-001
+ls -la data/extracted/demo-live-001              # 3 data files and manifest.json
+cat data/extracted/demo-live-001/manifest.json
+python -m ingestion extract --profile demo --batch-id demo-live-001   # refused, exit 1
+ls -a data/extracted                             # no .staging folder left behind
+git status --short                               # nothing under data/ appears
+```
+
+Expected results:
+
+- Counts of departments 2, employees 3 and documents 4.
+- `Verification: PASSED (3 files)`.
+- The second extract reports `already exists and is never overwritten`.
+- The database is unchanged: only SELECT statements run, inside a read-only
+  transaction.
+
+**Full extraction, safe refusal check.** This runs against the same database while it
+still holds only the demo documents. Start the API in terminal 1 with
+`python -m api` (small/clean), then in terminal 2:
+
+```bash
+python -m ingestion extract --profile small --batch-id small-live-check; echo "exit $?"
+ls -a data/extracted                             # no small-live-check, no .staging
+```
+
+Expected: exit 1, no batch folder or staging folder, and no MySQL connection. The
+message is `Profile small is extracted only from MySQL database
+'document_management_small_db'; set MYSQL_DATABASE=document_management_small_db`.
+
+The default `MYSQL_DATABASE` names the demo database, so the demo rows are never read
+for a small batch.
+
+**Full extraction, positive run.** This uses the isolated small database (2.6.1), which
+holds one variant. The API (`RMS_VARIANT`) and `--variant` must match the loaded
+variant. With the clean variant loaded, start `python -m api` in terminal 1, then in
+terminal 2:
+
+```bash
+MYSQL_DATABASE=document_management_small_db python -m ingestion extract --profile small --batch-id small-clean-live-001
+python -m ingestion verify --batch-id small-clean-live-001
+```
+
+With the faulty variant loaded instead, start `RMS_VARIANT=faulty python -m api`, then:
+
+```bash
+MYSQL_DATABASE=document_management_small_db python -m ingestion extract --profile small --variant faulty --batch-id small-faulty-live-001
+python -m ingestion verify --batch-id small-faulty-live-001
+```
+
+Expected:
+
+- Counts 10 / 100 / 1,000 / 2,500 / 1,000 / 5,000 for clean.
+- 2,499 versions and 5,001 activities for faulty.
+- The demo database is not touched.
+- An API serving another variant is refused, for example `RMS API serves fixture
+  small/clean, but small/faulty was requested`.
+- A MySQL database loaded with the other variant is not detected (4.7), so load the
+  variant you extract.
+
+### 4.10 Observed results
+
+#### Owner's live verification (WSL, local MySQL 8.0, Uvicorn on 127.0.0.1)
+
+**Demo batch `demo-live-001`** (MySQL `document_management_db`):
+
+| Check | Result |
+|---|---|
+| Records | Departments 2, employees 3, documents 4 |
+| `python -m ingestion verify --batch-id demo-live-001` | All three files verified |
+| Second extraction with the same batch ID | Rejected (`already exists and is never overwritten`) |
+| Verify on a corrupted temporary copy of a CSV | Rejected |
+| Original batch after those checks | Intact |
+
+**Full batch `small-faulty-live-001`** (MySQL `document_management_small_db`, RMS API
+serving small/faulty, `--chunk-size 500`, `--page-size 100`):
+
+| Dataset | Source | Records |
+|---|---|---:|
+| departments | EMS | 10 |
+| employees | EMS | 100 |
+| documents | DMS | 1,000 |
+| document_versions | DMS | 2,499 |
+| records | RMS | 1,000 |
+| document_activities | WMS | 5,001 |
+| **Total** | | **9,610** |
+
+| Check | Result |
+|---|---|
+| Independent verification | All six files verified; SHA-256 checksums and record counts matched the manifest |
+| RMS pagination | 10 pages of 100 records, 0 retries |
+| MySQL chunk size | 500 |
+| RMS/DMS overlap (informational) | 99.9%, consistent with the injected faults: one missing registration and one orphan record |
+
+The 2,499 versions (one removed for the version gap) and 5,001 activities (one duplicated
+event) are the expected faulty counts from 2.5.
+
+**Final local checks (owner):**
+
+| Check | Result |
+|---|---|
+| `pytest` | 593 passed in 18.62 s, 0 failed, 0 skipped, 1 existing Starlette deprecation warning. 593 equals the 554 unit tests plus the 39 opt-in MySQL integration tests |
+| `ruff check .` | Passed |
+| `ruff format --check .` | Passed, 57 files already formatted |
+| `pip check` | Passed |
+| Git | Generated and extracted data excluded |
+
+Not performed: a clean small live run, a scale extraction, the manual transfer (4.11)
+and any Databricks step.
+
+#### Automated checks (T5 implementation session, simulated sources)
+
+| Check | Result |
+|---|---|
+| Extraction tests | 234 passed (the five `test_ingestion_*.py` files) |
+| Full suite `pytest -q` | 554 passed, 39 skipped (MySQL integration tests are opt-in), 1 Starlette deprecation warning. Earlier counts were 496, then 520 after the small-database loader tests |
+| Demo batch from the demo fixture (fake MySQL) | 2 / 3 / 4 records, 4 files, verification passed |
+| Full batch from the small fixture (fake MySQL, in-process API) | Clean 10 / 100 / 1,000 / 2,500 / 1,000 / 5,000; faulty versions 2,499 and activities 5,001; verification passed |
+
+### 4.11 Manual transfer to Databricks (future operator step)
+
+This is not implemented or performed yet. It is recorded here from architecture
+section 15 for the Bronze task:
+
+1. Run `python -m ingestion verify --batch-id <batch_id>` and continue only if it
+   passes.
+2. Confirm access to the configured volume by uploading one tiny test file first. If
+   access fails, record the exact permission error before choosing another method.
+3. Upload the data files to `<volume>/batches/<batch_id>/`.
+4. Upload `manifest.json` **last**, so a reader never sees a manifest for files that
+   have not arrived.
+5. Verify presence, sizes, counts and checksums again on the Databricks side (T6
+   preflight).
+
+Never expose the laptop's MySQL or API publicly; Databricks cannot reach WSL `localhost`.
+
+### 4.12 Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `Configuration error: Missing required configuration value: MYSQL_PASSWORD` | Set it in the environment or the private `.env` (never in arguments) |
+| `Source file for departments not found` | Generate the profile (2.2) or pass `--source-dir` |
+| `already exists and is never overwritten` | Batches are immutable. Use a new `--batch-id` |
+| `Invalid batch ID` | Use 1–64 letters, digits, `-` or `_`, starting with a letter or digit |
+| `RMS API request for /health failed (ConnectionError)` | Start the API (3.3) or set `RECORDS_API_URL` |
+| `RMS API returned HTTP 503 ... gave up after 3 retries` | The API has no usable fixture. Check its log and restart it with the right `RMS_PROFILE` and `RMS_VARIANT` |
+| `is extracted only from MySQL database ...` | Set `MYSQL_DATABASE` for that run, e.g. `MYSQL_DATABASE=document_management_small_db python -m ingestion extract --profile small` |
+| `RMS API serves fixture small/clean, but small/faulty was requested` | Restart the API with `RMS_PROFILE` and `RMS_VARIANT` matching `--profile` and `--variant` |
+| `RMS API /health does not report its fixture profile and variant` | The API build predates T5 or was started without `python -m api`. Restart it from this branch |
+| `Connected to an unexpected MySQL database` | The server reported a different database from `MYSQL_DATABASE`. Check the connection settings |
+| `MySQL error 1045` or `2003` | Wrong credentials, or MySQL is not running (1.11) |
+| `documents returned no records` | The table is empty; load a fixture first (2.6) |
+| `Verification: FAILED` | A file was changed, removed or added after extraction. Extract again under a new batch ID |
+| A `.staging` folder remains after a crash or power loss | It belongs to an interrupted attempt and has no published batch. Delete `data/extracted/.staging/<batch_id>.<run_id>/` by hand after checking it is not in use |

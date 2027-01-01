@@ -29,14 +29,20 @@
 
 -- -----------------------------------------------------------------------------
 -- Section 1. Database identity
--- The scripts must run in the local development database.
+-- The scripts must run in one of the two explicitly approved local databases:
+--   document_management_db        default; holds the demo (or scale) profile
+--   document_management_small_db  isolated database for the small profile
+-- Any other database is reported as UNEXPECTED DATABASE.
 -- -----------------------------------------------------------------------------
 SELECT
     DATABASE()     AS current_database,
     VERSION()      AS mysql_version,
     CURRENT_USER() AS connected_as,
     CASE
-        WHEN DATABASE() = 'document_management_db' THEN 'OK'
+        WHEN DATABASE() IN (
+            'document_management_db',
+            'document_management_small_db'
+        ) THEN 'OK'
         WHEN DATABASE() IS NULL THEN 'NO DATABASE SELECTED'
         ELSE 'UNEXPECTED DATABASE'
     END            AS database_status;
