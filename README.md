@@ -1,5 +1,7 @@
 # Enterprise Document and Records Management Data Pipeline
 
+[![CI](https://github.com/darshanbm26/document-data-pipeline/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/darshanbm26/document-data-pipeline/actions/workflows/ci.yml)
+
 An end-to-end data engineering project that integrates, validates, reconciles and
 reports on document metadata from four simulated enterprise systems. The pipeline
 runs local extraction on WSL and processes data through Bronze, Silver and Gold
@@ -136,7 +138,7 @@ checksums are verified against the manifest after transfer.
 | HTTPX | API tests through FastAPI's test client | Local WSL | Installed |
 | Ruff | Linting and format checks | Local WSL | Configured in `pyproject.toml` |
 | Git and GitHub | Version control, feature branches and pull requests | Local WSL and GitHub | In use |
-| GitHub Actions | Pull request test and lint automation | GitHub | Planned |
+| GitHub Actions | Pull request lint, format and test automation | GitHub | Workflow added, first GitHub run pending |
 
 "Smoke-tested" means the tool itself was checked on its own. No pipeline stage uses
 it yet.
@@ -199,6 +201,9 @@ exceptions**:
 
 ```text
 document-data-pipeline/
+├── .github/
+│   └── workflows/
+│       └── ci.yml             # GitHub Actions CI: lint, format check and unit tests
 ├── config/
 │   ├── __init__.py
 │   └── settings.py            # Non-secret defaults, environment parsing and validation
@@ -232,7 +237,6 @@ Planned paths and contents. Each new directory will be created with its first us
 | `notebooks/` | Numbered Databricks Python notebook sources |
 | `sql/` | Reporting and reconciliation queries |
 | `tests/` | More unit tests and small synthetic fixtures as components are built |
-| `.github/workflows/` | Local test and lint automation |
 | `data/generated/`, `data/extracted/` | Generated fixtures and batch exports (ignored by Git) |
 
 ## Getting Started
@@ -335,6 +339,37 @@ The unit tests use only synthetic values. They need no MySQL database, Databrick
 workspace, network access, real `.env` file or real credentials, and they guard against
 reading a local `.env` by accident.
 
+## Continuous Integration
+
+GitHub Actions runs the same quality checks automatically in a clean environment, so a
+change that breaks linting, formatting or tests is caught before it is merged. The
+workflow is defined in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+- **When it runs:** on pull requests targeting `main`, on pushes to `main`, and manually
+  from the Actions tab (`workflow_dispatch`).
+- **Environment:** GitHub-hosted Ubuntu 24.04 runner with Python 3.12.
+- **Checks, in order:** install the locked dependencies from `requirements-lock.txt`,
+  `pip check`, `ruff check .`, `ruff format --check .` and `pytest -v`. Any failing check
+  fails the run.
+- **Credentials:** none. The workflow reads the repository only, uses no secrets, and
+  needs no MySQL database, Databricks workspace or `.env` file.
+
+To reproduce the checks locally, activate the virtual environment and run:
+
+```bash
+python -m pip install -r requirements-lock.txt
+python -m pip check
+python -m ruff check .
+python -m ruff format --check .
+python -m pytest -v
+```
+
+Results appear in the repository's
+[Actions tab](https://github.com/darshanbm26/document-data-pipeline/actions/workflows/ci.yml)
+and in the checks section of each pull request. The badge at the top of this README
+shows the latest result on `main`. It may show no status until the workflow has been
+merged and has run on `main`.
+
 ## First Working Demonstration
 
 **Planned acceptance criteria. The demo has not been run yet.**
@@ -379,8 +414,8 @@ Expected results:
 | T1.2 | Claude Code development instructions (`CLAUDE.md`) | Completed |
 | T1.3 | README, changelog, MIT license and directory map | Completed |
 | T1.4 | Secret-free `.env.example` and configuration validation | Completed |
-| T1.5 | Local pytest and Ruff checks | Current |
-| T1.6 | GitHub Actions for pull request checks | Planned |
+| T1.5 | Local pytest and Ruff checks | Completed |
+| T1.6 | GitHub Actions for pull request checks | Current: workflow implemented locally, GitHub run pending |
 | T2–T3 | MySQL DDL and deterministic synthetic data generator | Planned |
 | T4–T6 | Mock RMS API, extraction with manifests and Bronze loads | Planned |
 | T7–T10 | Silver, data quality, reconciliation and Gold reports | Planned |

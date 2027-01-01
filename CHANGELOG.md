@@ -9,6 +9,13 @@ No versions have been released yet.
 
 ### Added
 
+- `.github/workflows/ci.yml` GitHub Actions workflow (`CI`) for pull requests to
+  `main`, pushes to `main` and manual runs. On Ubuntu 24.04 with Python 3.12 it
+  installs the locked dependencies (with pip caching keyed on `requirements-lock.txt`),
+  runs `pip check`, `ruff check`, `ruff format --check` and `pytest -v`. It uses
+  read-only permissions, does not persist credentials at checkout, uses no secrets,
+  pins official actions to commit SHAs, has a 10-minute timeout and cancels superseded
+  pull request runs (T1.6).
 - `pyproject.toml` with pytest configuration (test discovery in `tests/`, imports from
   the repository root, strict config, marker and xfail checks) and Ruff configuration
   (Python 3.12, line length 88, rule sets E, W, F, I, B and UP, double-quote formatting).
@@ -54,6 +61,8 @@ No versions have been released yet.
   is unchanged (T1.5).
 - Added a testing and code quality section to `README.md`, updated the technology stack,
   repository structure and roadmap, and marked T1.4 complete (T1.5).
+- Added a CI status badge and a Continuous Integration section to `README.md`, updated
+  the technology stack, repository structure and roadmap, and marked T1.5 complete (T1.6).
 
 ### Fixed
 
