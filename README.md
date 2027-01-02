@@ -15,8 +15,10 @@ Delta Lake layers on Databricks.
 > quality checks and gates (T8) were verified on Databricks by the owner for the same two
 > batches, with a replay of each, and merged through PR #13. Cross-system reconciliation
 > (T9) was verified on Databricks by the owner for the same two batches, with a replay
-> of each; its GitHub Actions run and merge are pending. Gold has not been built, so the
-> end-to-end pipeline is not complete. See the [Project Roadmap](#project-roadmap) for progress.
+> of each, and merged through PR #14. The Gold layer (T10) was verified on Databricks
+> by the owner for the same two batches, with a replay of each; its GitHub Actions run
+> and merge are pending. Controlled publication has not been built, so the end-to-end
+> pipeline is not complete. See the [Project Roadmap](#project-roadmap) for progress.
 
 ## Business Problem
 
@@ -138,10 +140,10 @@ checksums are verified against the manifest after transfer.
 | Requests | Paginated API extraction | Local WSL | Used by the RMS extractor (T5); live run against Uvicorn verified locally (10 pages, 0 retries) |
 | PyArrow | Parquet export of database extracts | Local WSL | Writes and verifies the DMS Parquet files (T5) |
 | python-dotenv | Loading local configuration from an ignored `.env` file | Local WSL | Installed |
-| PySpark | Distributed processing of Bronze, Silver and Gold | Databricks | Bronze loads run on Databricks serverless compute (T6, owner-verified). Silver processing run on the same compute (T7, owner-verified). Quality checks run on the same compute (T8, owner-verified). Reconciliation run on the same compute (T9, owner-verified). Gold not built. Not installed locally |
-| Databricks | Cloud compute, volumes and managed tables | Databricks | Free Edition: Unity Catalog volume, serverless notebooks and a Serverless Starter SQL Warehouse used for T6, T7, T8 and T9 (owner-verified) |
-| Delta Lake | Bronze, Silver, Gold and audit tables | Databricks | Six Bronze tables and `audit.bronze_deliveries` created and loaded (T6, owner-verified). Silver tables, `quarantine_records` and `audit.silver_runs` created and merged into for the demo (`workspace.silver`) and full (`workspace.silver_small`) batches (T7, owner-verified). `audit.data_quality_results` created as a Delta table, with 504 result rows from four attempts (T8, owner-verified). `reconciliation_results` (in `workspace.silver` and `workspace.silver_small`) and `audit.reconciliation_runs` created as Delta tables: 8 stored findings and 52 run-log rows from four attempts (T9, owner-verified). Gold and the later audit tables not built |
-| Pytest | Automated unit tests and opt-in MySQL integration tests | Local WSL | 863 unit tests (82 added in T6, 85 in T7, 64 in T8 and 78 in T9, no Spark needed) and 39 opt-in MySQL integration tests. Latest local run: 863 passed and 39 skipped, because MySQL was not enabled. Owner run before T9: 824 passed with MySQL enabled |
+| PySpark | Distributed processing of Bronze, Silver and Gold | Databricks | Bronze loads run on Databricks serverless compute (T6, owner-verified). Silver processing run on the same compute (T7, owner-verified). Quality checks run on the same compute (T8, owner-verified). Reconciliation run on the same compute (T9, owner-verified). Gold built on the same compute (T10, owner-verified). Not installed locally |
+| Databricks | Cloud compute, volumes and managed tables | Databricks | Free Edition: Unity Catalog volume, serverless notebooks and a Serverless Starter SQL Warehouse used for T6, T7, T8, T9 and T10 (owner-verified) |
+| Delta Lake | Bronze, Silver, Gold and audit tables | Databricks | Six Bronze tables and `audit.bronze_deliveries` created and loaded (T6, owner-verified). Silver tables, `quarantine_records` and `audit.silver_runs` created and merged into for the demo (`workspace.silver`) and full (`workspace.silver_small`) batches (T7, owner-verified). `audit.data_quality_results` created as a Delta table, with 504 result rows from four attempts (T8, owner-verified). `reconciliation_results` (in `workspace.silver` and `workspace.silver_small`) and `audit.reconciliation_runs` created as Delta tables: 8 stored findings and 52 run-log rows from four attempts (T9, owner-verified). Gold tables in `workspace.gold` (10 tables, demo) and `workspace.gold_small` (13 tables, full) and `audit.gold_runs` created and written with replay-safe `MERGE` statements; replays changed no row (T10, owner-verified) |
+| Pytest | Automated unit tests and opt-in MySQL integration tests | Local WSL | 944 unit tests (82 added in T6, 85 in T7, 64 in T8, 78 in T9 and 81 in T10, no Spark needed) and 39 opt-in MySQL integration tests. Latest local run: 944 passed and 39 skipped, because MySQL was not enabled. Owner run before T9: 824 passed with MySQL enabled |
 | HTTPX | API tests through FastAPI's test client | Local WSL | Used by the RMS API tests (T4) and the in-process extraction tests (T5) |
 | Ruff | Linting and format checks | Local WSL | Configured in `pyproject.toml` |
 | Git and GitHub | Version control, feature branches and pull requests | Local WSL and GitHub | In use |
@@ -153,7 +155,7 @@ checksums are verified against the manifest after transfer.
 |---|---|---|---|
 | Bronze | Keeps original source values for all six datasets. Adds `_batch_id`, `_source_system`, `_source_file`, `_ingestion_timestamp` and a stable `_source_row_position`. Skips identical deliveries on replay and rejects changed content under an existing batch ID. | `bronze.documents` with raw DMS rows and batch metadata | Implemented (T6); verified on Databricks by the owner |
 | Silver | Trims and standardizes values, parses dates, flattens event details, deduplicates, validates, flags business exceptions and reconciles systems. | `silver.documents` with `owner_flag`, `silver.quarantine_records`, `silver.reconciliation_results` | Cleaning, validation, deduplication, quarantine and `owner_flag` implemented (T7) and verified on Databricks by the owner. Quality checks and gates implemented (T8) and verified on Databricks by the owner. Reconciliation and `silver.reconciliation_results` implemented (T9) and verified on Databricks by the owner |
-| Gold | Builds dimensions, facts and reporting summaries per reporting date. | `ownership_summary`, `reconciliation_summary`, `workflow_summary`, `fact_document_snapshot` | Planned (T10) |
+| Gold | Builds dimensions, facts and reporting summaries per reporting date. | Four dimensions, `fact_document_activity`, `fact_document_workflow`, `fact_document_snapshot` and six summaries | Implemented (T10) and verified on Databricks by the owner for the demo and full batches, with replays |
 
 Schema names follow the default layout (`bronze`, `silver`, `gold`, `audit`) and are
 configurable.
@@ -166,8 +168,9 @@ Databricks by the owner). T8 adds the quality checks, the section 19 gates and
 `audit.data_quality_results` (verified on Databricks by the owner; see
 [Data Quality Checks and Gates](#data-quality-checks-and-gates)). T9 adds cross-system
 reconciliation and `silver.reconciliation_results` (verified on Databricks by the owner;
-see [Cross-System Reconciliation](#cross-system-reconciliation)). Gold
-reporting is planned (T10). Detailed rules are in sections
+see [Cross-System Reconciliation](#cross-system-reconciliation)). T10 adds the
+Gold reports built on them (verified on Databricks by the owner; see
+[Gold Analytics](#gold-analytics)). Detailed rules are in sections
 5, 18, 19 and 20 of the [architecture](docs/ARCHITECTURE.md).
 
 The pipeline separates **invalid source data** from **valid records that contain business
@@ -239,15 +242,18 @@ document-data-pipeline/
 │   ├── 001_create_documents.sql          # DMS documents table (run first)
 │   ├── 002_create_document_versions.sql  # DMS document_versions table (run second)
 │   └── 003_verify_schema.sql             # Read-only schema and drift checks (run third)
+├── sql/
+│   └── gold_reports.sql       # Read-only Gold reports and validation queries (T10)
 ├── docs/
 │   ├── ARCHITECTURE.md        # Design v2 project specification
 │   └── runbook.md             # Setup, verification, recovery and observed results
-├── notebooks/                 # Databricks sources (T6–T9); run in Databricks only
+├── notebooks/                 # Databricks sources (T6–T10); run in Databricks only
 │   ├── 00_preflight.py        # Notebook: namespace, volume and batch checks (no writes)
 │   ├── 01_bronze.py           # Notebook: verified, replay-safe Bronze Delta load
 │   ├── 02_silver.py           # Notebook: Silver cleaning, quarantine and current-state MERGE
 │   ├── 03_quality.py          # Notebook: quality checks, gates, data_quality_results
 │   ├── 04_reconcile.py        # Notebook: cross-system reconciliation, reconciliation_results
+│   ├── 05_gold.py             # Notebook: Gold dimensions, facts and the six reports
 │   ├── bronze_support.py      # Module: contract, preflight, positions, replay (no Spark)
 │   ├── bronze_spark.py        # Module: Spark/Delta adapter used by both notebooks
 │   ├── silver_support.py      # Module: Silver rules, reference engine, preflight (no Spark)
@@ -255,7 +261,9 @@ document-data-pipeline/
 │   ├── quality_support.py     # Module: quality rules, gate decisions, reference (no Spark)
 │   ├── quality_spark.py       # Module: Spark measurements and the results MERGE
 │   ├── reconcile_support.py   # Module: reconciliation rules, upstream gates, reference
-│   └── reconcile_spark.py     # Module: Spark reconciliation engine and the two MERGEs
+│   ├── reconcile_spark.py     # Module: Spark reconciliation engine and the two MERGEs
+│   ├── gold_support.py        # Module: Gold model, grains, upstream gates, reference
+│   └── gold_spark.py          # Module: Spark Gold engine and replay-safe MERGE writes
 ├── ingestion/
 │   ├── __main__.py, cli.py    # python -m ingestion extract|verify
 │   ├── contracts.py           # Datasets, file names, fields and Parquet schemas
@@ -282,7 +290,9 @@ document-data-pipeline/
 │       ├── test_quality_support.py # Quality rules, thresholds, gate, evidence, no Spark
 │       ├── test_quality_spark_write.py  # Audit write path with a pyspark stand-in
 │       ├── test_reconcile_support.py    # Reconciliation rules, gates, fixtures, no Spark
-│       └── test_reconcile_spark_write.py  # Reconciliation writes, pyspark stand-in
+│       ├── test_reconcile_spark_write.py  # Reconciliation writes, pyspark stand-in
+│       ├── test_gold_support.py   # Gold model, reports, gates, fixtures, no Spark
+│       └── test_gold_spark_write.py  # Gold MERGE writes, pyspark stand-in
 ├── .env.example               # Secret-free configuration template
 ├── .gitignore                 # Excludes .venv, credentials, generated data, local settings
 ├── CHANGELOG.md               # Notable repository changes
@@ -301,8 +311,8 @@ Planned paths and contents. Each new directory will be created with its first us
 | Path | Planned contents |
 |---|---|
 | `docs/` | Data dictionary and demo evidence (in addition to the architecture and runbook) |
-| `notebooks/` | Later notebooks: 05_gold and 06_publish |
-| `sql/` | Reporting and reconciliation queries |
+| `notebooks/` | Later notebook: 06_publish |
+| `sql/` | More reporting and reconciliation queries |
 | `tests/` | More unit tests and small synthetic fixtures as components are built |
 
 `data/generated/` (generator output) and `data/extracted/` (extraction batches) are
@@ -1170,6 +1180,104 @@ run-log rows) next to the first. Silver, the quarantine and the T8 results are o
 read, so they do not change. Readers take the latest `COMPLETED` attempt, never the sum.
 Run IDs and SQL are in [runbook sections 8.14–8.15](docs/runbook.md#815-observed-results).
 
+## Gold Analytics
+
+**Status (T10): implemented, tested locally, and verified on Databricks by the owner.**
+The owner ran `05_gold` for the demo and full batches, with a replay of each, on
+serverless compute, and checked the results with
+[`sql/gold_reports.sql`](sql/gold_reports.sql):
+
+- all four attempts `COMPLETED`;
+- every recorded figure matched the locally derived expected results;
+- both replays reported 0 inserted, 0 updated and 0 deleted rows for every table.
+
+The GitHub Actions run and the merge are pending. Local tests (81, no Spark) and the live
+evidence are recorded separately in
+[runbook sections 9.13 and 9.15](docs/runbook.md#915-observed-results).
+
+`notebooks/05_gold.py` builds the Gold layer for one batch and one `reporting_date`.
+It writes to its own schema: `workspace.gold` for the demo and `workspace.gold_small`
+for the small scenario.
+
+| Table | Grain |
+|---|---|
+| `dim_department`, `dim_employee`, `dim_document` | One row per business key (latest values, no SCD2) |
+| `dim_date` | One row per calendar date, whole years around every model date |
+| `fact_document_activity` | One row per `activity_id` |
+| `fact_document_workflow` | One row per `document_id, workflow_id` (one approval attempt) |
+| `fact_document_snapshot` | One row per `reporting_date, document_id` |
+| `document_summary`, `ownership_summary`, `expiry_summary`, `reconciliation_summary`, `workflow_summary`, `data_quality_summary` | One row per `reporting_date` and group |
+
+- **Upstream gates:** Gold runs only when both of these hold:
+  - the namespace's latest Silver run, quality attempt and reconciliation attempt agree
+    and succeeded;
+  - every current Silver row belongs to the batch.
+
+  No older attempt is used instead of a newer failed one, and warnings do not block.
+- **Reports:**
+  - ownership exceptions count ACTIVE documents only;
+  - expiry buckets use calendar days from the reporting date, never `current_date()`;
+  - reconciliation counts come from the one selected T9 attempt, never history;
+  - the mean approval time covers completed approvals only;
+  - row accounting comes from the selected Silver run.
+- **Grains:** every child table is aggregated per document before joining. Grains and
+  totals are validated before writing and again after.
+- **Replay:** each table is written with a `MERGE`. An identical replay changes no row.
+  Snapshot and summary rows are replaced only for their own reporting date, so earlier
+  dates are kept and no stale group remains.
+- **SQL:** [`sql/gold_reports.sql`](sql/gold_reports.sql) holds read-only reports and
+  validation queries.
+
+**Definitions.**
+
+- **Ownership exceptions** are ACTIVE documents whose owner is inactive or missing. Other
+  lifecycle states are counted but never exceptions.
+- **Expiry buckets** use calendar days from `reporting_date` to `expiry_date`: EXPIRED
+  below 0, then 0-7, 8-30, 31-60, 61-90, LATER, and NO_DATE when there is no date.
+- **Approval duration** is the time from the one submission to the one decision of an
+  attempt, exact to the microsecond. Pending, invalid and ambiguous attempts have none,
+  and the mean covers approvals only.
+- **Snapshot and summary rows** are per reporting date. A replay of the same date
+  changes only rows whose values changed, and removes vanished groups of that date only.
+
+**Demo (`demo-live-001` → `workspace.gold`, runs `0b2360ed…` and replay `95f50b04…`),
+owner-verified:**
+
+- 10 tables; `dim_date` covers 2017-01-01 to 2027-12-31.
+- Four documents: three ACTIVE and one ARCHIVED.
+- DEP001 has one active `INACTIVE_OWNER` document and DEP002 one active
+  `MISSING_OWNER` document. DOC004 (ARCHIVED) is not an exception.
+- Two documents are LATER and two NO_DATE.
+- Every reconciliation rule is `SKIPPED` with NULL measures.
+- The three source datasets balance.
+
+**Full (`small-faulty-live-001` → `workspace.gold_small`, runs `5da8b26c…` and replay
+`32822f9d…`), owner-verified:**
+
+| Result | Value |
+|---|---|
+| Tables, total rows | 13 tables, 17,424 rows (a sum across different grains) |
+| Documents | 1000, 641 ACTIVE |
+| Activity facts | 5000, matching Silver |
+| Workflow attempts | 1091: 848 approved, 135 rejected, 108 pending, 0 invalid, 0 ambiguous |
+| Ownership exceptions | DOC000005 (DEP009, `INACTIVE_OWNER`), DOC000006 (DEP007, `MISSING_OWNER`) |
+| Expiry | EXPIRED 161, 0-7 0, 8-30 1, 31-60 12, 61-90 10, LATER 481, NO_DATE 335 |
+| Reconciliation | 4 findings from the one applicable attempt: `ARCHIVE_CONFLICT`, `MISSING_DMS`, `MISSING_RMS` and `QUARANTINED_RMS`, 1 each |
+| Row accounting | 9610 received = 9608 accepted + 1 duplicate + 0 superseded + 1 rejected; six datasets balanced |
+| SQL checks | No grain, total, duration, date, reconciliation or accounting discrepancy |
+
+Mean approval durations were not recorded live, so only their local expectations exist
+(runbook 9.13). Not claimed:
+
+- incremental processing;
+- controlled publication;
+- live failure recovery;
+- the scale profile and performance;
+- production readiness.
+
+Setup, widgets, expected results, verification SQL and limitations are in
+[runbook section 9](docs/runbook.md#9-databricks-gold-analytics-t10).
+
 ## Testing and Code Quality
 
 - **pytest** runs the automated tests in `tests/`.
@@ -1213,7 +1321,12 @@ either. The reconciliation tests (`test_reconcile_support.py`) run the T9 refere
 engine on the demo, clean full and faulty full fixtures from the same chain (checking the
 findings against the injected fault keys) and on small synthetic cases for every rule,
 upstream gate, alignment check, replay and preflight; `test_reconcile_spark_write.py`
-runs the real `reconcile_spark` writes against the same stand-in.
+runs the real `reconcile_spark` writes against the same stand-in. The Gold tests
+(`test_gold_support.py`) build the Gold model from the demo and faulty full fixtures
+through the same chain, comparing it with independent counts. They also cover every
+expiry boundary, workflow case, upstream gate, replay, reporting date and preflight.
+`test_gold_spark_write.py` runs the real `gold_spark` writes against the stand-in,
+extended with a fake Gold `MERGE`.
 
 The MySQL integration tests in `tests/integration/` are skipped unless
 `RUN_MYSQL_INTEGRATION=1` is set, so `python -m pytest` reports them as skipped, not
@@ -1269,7 +1382,10 @@ shows the latest result on `main`.
 - **Reconciliation:** `04_reconcile` ran on Databricks for that batch (T9,
   owner-verified): every comparison `SKIPPED` (no RMS, versions or WMS in the demo), a
   completed attempt with zero findings, and a replay with the same result.
-- **Gold:** not built, so the ownership report below has not been produced.
+- **Gold:** `05_gold` ran on Databricks for that batch (T10, owner-verified). The
+  ownership report shows one active `INACTIVE_OWNER` document in DEP001 and one active
+  `MISSING_OWNER` document in DEP002, with DOC004 excluded. A replay changed no row.
+- **Publication:** not built (T12), so the demonstration is not complete.
 
 The first demo uses three source datasets (`departments` and `employees` from EMS CSV,
 `documents` from DMS MySQL). It runs a small deterministic fixture through manual upload
@@ -1320,13 +1436,13 @@ Expected results:
 | T6 | Databricks batch preflight and Bronze loads | Completed (verified on Databricks by the owner; merged, PR #11) |
 | T7 | Databricks Silver: cleaning, validation, deduplication, quarantine, owner flags | Completed (verified on Databricks by the owner; merged, PR #12) |
 | T8 | Data quality checks, quality gates and `audit.data_quality_results` | Completed (verified on Databricks by the owner; merged, PR #13) |
-| T9 | Cross-system reconciliation and `silver.reconciliation_results` | Current: implemented, tested locally and verified on Databricks by the owner; GitHub Actions run and merge pending |
-| T10 | Gold reports | Planned |
+| T9 | Cross-system reconciliation and `silver.reconciliation_results` | Completed (verified on Databricks by the owner; merged, PR #14) |
+| T10 | Gold dimensional model and business reports | Current: implemented, tested locally and verified on Databricks by the owner; GitHub Actions run and merge pending |
 | T11–T14 | Incremental runs, failure recovery, measured optimization and reproducible demo guide | Planned |
 
 Phase 0 checked the environment and individual tools only. Bronze, Silver and the
-quality checks and reconciliation run on Databricks, but Gold and publication have not
-been built, so the end-to-end pipeline is not complete.
+quality checks, reconciliation and Gold run on Databricks, but controlled publication
+has not been built, so the end-to-end pipeline is not complete.
 
 ## Documentation
 
