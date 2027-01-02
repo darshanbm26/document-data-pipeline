@@ -9,6 +9,45 @@ No versions have been released yet.
 
 ### Added
 
+- Databricks Silver layer (T7). Implemented, tested locally, and verified on Databricks
+  by the repository owner (see Changed):
+  - **`notebooks/02_silver.py`:** a Databricks notebook source. It reads one Bronze batch,
+    runs preflight, runs an engine parity self-check on a synthetic probe batch, cleans
+    and validates the rows, checks the accounting, and merges the result into Silver.
+    It uses the notebook's `spark` session; demo mode processes 3 datasets, full mode 6.
+  - **`notebooks/silver_support.py`:** pure Python, no Spark. It holds:
+    - parameters (with a `silver` role in `schema_mapping`) and the Silver table contract
+    - the rules as data: field kinds, required fields, status lists, row rules, business
+      keys, ordering columns and secondary uniqueness
+    - a reference engine used by the local tests and the on-Databricks parity check
+    - preflight: Bronze table compatibility, `COMPLETED` deliveries with one
+      fingerprint, Bronze counts equal to delivery counts, UTC session time zone,
+      `SKIPPED` checks outside the mode, and scenario binding of the Silver namespace
+  - **`notebooks/silver_spark.py`:** compiles the same rules to native PySpark (ANSI-safe
+    `try_cast` behind strict patterns, no UDFs, `collect` or `toPandas`) and writes with
+    SQL `MERGE` by business key with change detection. Quarantine is insert-only.
+  - **Rules:** trimming, status and HR alias normalization, ISO date and UTC timestamp
+    parsing, safe integer and Boolean conversion, activity `details` flattened into
+    `previous_status`, `new_status` and `comments`, `owner_flag` recomputed from current
+    employees, `VERSION_GAP` and `is_latest_version` (`current_version` unchanged),
+    record date, range and retention checks. Orphans and archive conflicts are kept for
+    T9.
+  - **Deduplication:** exact duplicates collapsed, older rows `superseded`, latest valid
+    row by update timestamp wins, conflicting ties quarantined (`CONFLICTING_TIE`).
+  - **`silver.quarantine_records`:** reason codes plus the original payload and its
+    format, keyed by batch, dataset, source file and row position.
+  - **`audit.silver_runs`:** `STARTED`, `COMPLETED` and `FAILED` events with
+    `received = accepted + duplicate + superseded + rejected` per dataset.
+  - **`tests/unit/test_silver_support.py`:** 85 local tests, with no Spark needed. They
+    cover conversions, quarantine payloads, deduplication and ties, cross-batch updates,
+    ownership, versions, records, activities, accounting, replay, preflight failures,
+    scenario isolation, probe coverage, and the real extraction-to-Bronze-reader chain
+    for the demo and small batches.
+  - **`docs/runbook.md` section 6:** design, isolation, rules, schema SQL, manual import,
+    widget values, run order, expected and observed results, read-only verification SQL,
+    MERGE and quarantine idempotency, warning versus rejection, limitations and
+    troubleshooting.
+
 - Databricks batch preflight and Bronze load (T6). Implemented, tested locally, and
   verified on Databricks by the repository owner (see Changed):
   - **`notebooks/00_preflight.py`:** a Databricks notebook source. It checks the Spark
@@ -268,6 +307,40 @@ No versions have been released yet.
 
 ### Changed
 
+- T6 merged through PR #11. `README.md`: status, technology stack, medallion layer
+  status, data quality status, repository structure, test counts, first-demo progress
+  and roadmap updated for T7, plus a new Databricks Silver Layer section that explains
+  how Bronze and Silver differ. `docs/runbook.md`: the scope lists T7 and section 5
+  records the T6 merge. The T7 GitHub Actions run and merge are pending.
+- Recorded the owner's Databricks verification of T7 (Free Edition, serverless notebook
+  compute, Serverless Starter SQL Warehouse, catalog `workspace`, reporting date
+  2026-12-30). The owner executed it; this entry only documents it:
+  - **Setup:** `02_silver`, `silver_support.py` and `silver_spark.py` imported by hand
+    next to the T6 sources. Demo Silver in `workspace.silver`, full Silver in
+    `workspace.silver_small`, run log in `workspace.audit`.
+  - **`demo-live-001`:** preflight and the Spark engine self-check passed. The first
+    run accepted and inserted 2 / 3 / 4 = 9 rows with 0 duplicate, superseded or
+    rejected, and 2 ownership warning rows. DOC001 `INACTIVE_OWNER`, DOC003
+    `MISSING_OWNER`, DOC002 and DOC004 `VALID`: exactly two active ownership exceptions
+    (DEP001 and DEP002). No quarantine rows. The replay left all 9 rows unchanged
+    (0 inserted, 0 updated, 0 quarantined).
+  - **`small-faulty-live-001`:** preflight and the engine self-check passed. 9,610
+    received = 9,608 accepted + 1 duplicate + 0 superseded + 1 rejected, with 3 warning
+    rows among the accepted. 9,608 inserted and 1 quarantine row.
+  - **Transformation and quarantine:** REC000007 (DOC000007, RMS `records.jsonl` row
+    264) quarantined with `INVALID_DATE` for `retention_end_date = 2027-02-30`, with its
+    original JSON line kept and no accepted copy. Activity details flattened into
+    `previous_status`, `new_status` and `comments`.
+  - **Deduplication:** ACT0000001 kept once; 5,000 activities, 5,000 distinct IDs.
+  - **Ownership classification:** `VALID` 998, `INACTIVE_OWNER` 1 (DOC000005),
+    `MISSING_OWNER` 1 (DOC000006).
+  - **Version validation:** DOC000002 has versions 1, 3 and 4; version 3 has
+    `VERSION_GAP`; only version 4 has `is_latest_version = true`.
+  - **Replay:** all 9,608 rows unchanged, 0 inserted, 0 updated, 0 quarantine rows
+    added. Seven Silver tables present, with Delta format confirmed for
+    `documents`; the demo schema still held its 4 documents.
+  - **Not verified live:** interruption recovery, the scale profile, quality gates,
+    reconciliation and Gold.
 - `README.md`: T5 marked completed and merged (PR #10). T6 marked current. Added a
   Databricks Bronze Layer section, and updated the notebooks in the repository structure
   and the test counts.

@@ -8,11 +8,13 @@ runs local extraction on WSL and processes data through Bronze, Silver and Gold
 Delta Lake layers on Databricks.
 
 > **Status: under development.** Local extraction into verified batches is complete
-> (T5). The Databricks Bronze layer (T6) has been run and verified on Databricks by the
-> repository owner for the three-dataset demo batch and the full six-dataset small batch,
-> including idempotent replays; its pull request is pending. Silver and Gold have not been
-> built, so the end-to-end pipeline is not complete yet. See the
-> [Project Roadmap](#project-roadmap) for progress.
+> (T5). The Databricks Bronze layer (T6) was verified on Databricks by the repository
+> owner for the three-dataset demo batch and the full six-dataset small batch, including
+> idempotent replays, and was merged through PR #11. The Silver layer (T7) is implemented,
+> tested locally and verified on Databricks by the owner for the same two batches,
+> including idempotent replays; its GitHub Actions run and merge are pending. Quality
+> gates, reconciliation and Gold have not been built, so the end-to-end pipeline is not
+> complete. See the [Project Roadmap](#project-roadmap) for progress.
 
 ## Business Problem
 
@@ -134,10 +136,10 @@ checksums are verified against the manifest after transfer.
 | Requests | Paginated API extraction | Local WSL | Used by the RMS extractor (T5); live run against Uvicorn verified locally (10 pages, 0 retries) |
 | PyArrow | Parquet export of database extracts | Local WSL | Writes and verifies the DMS Parquet files (T5) |
 | python-dotenv | Loading local configuration from an ignored `.env` file | Local WSL | Installed |
-| PySpark | Distributed processing of Bronze, Silver and Gold | Databricks | Bronze loads run on Databricks serverless compute (T6, owner-verified). Silver and Gold not built. Not installed locally |
-| Databricks | Cloud compute, volumes and managed tables | Databricks | Free Edition: Unity Catalog volume, serverless notebooks and a Serverless Starter SQL Warehouse used for T6 (owner-verified) |
-| Delta Lake | Bronze, Silver, Gold and audit tables | Databricks | Six Bronze tables and `audit.bronze_deliveries` created and loaded (T6, owner-verified). Silver, Gold and the later audit tables not built |
-| Pytest | Automated unit tests and opt-in MySQL integration tests | Local WSL | 636 unit tests (82 added in T6, no Spark needed) and 39 opt-in MySQL integration tests. Latest local run: 636 passed and 39 skipped, because MySQL was not enabled. T5 owner run: 593 passed with MySQL enabled |
+| PySpark | Distributed processing of Bronze, Silver and Gold | Databricks | Bronze loads run on Databricks serverless compute (T6, owner-verified). Silver processing run on the same compute (T7, owner-verified). Gold not built. Not installed locally |
+| Databricks | Cloud compute, volumes and managed tables | Databricks | Free Edition: Unity Catalog volume, serverless notebooks and a Serverless Starter SQL Warehouse used for T6 and T7 (owner-verified) |
+| Delta Lake | Bronze, Silver, Gold and audit tables | Databricks | Six Bronze tables and `audit.bronze_deliveries` created and loaded (T6, owner-verified). Silver tables, `quarantine_records` and `audit.silver_runs` created and merged into for the demo (`workspace.silver`) and full (`workspace.silver_small`) batches (T7, owner-verified). Gold and the later audit tables not built |
+| Pytest | Automated unit tests and opt-in MySQL integration tests | Local WSL | 721 unit tests (82 added in T6 and 85 in T7, no Spark needed) and 39 opt-in MySQL integration tests. Latest local run: 721 passed and 39 skipped, because MySQL was not enabled. T5 owner run: 593 passed with MySQL enabled |
 | HTTPX | API tests through FastAPI's test client | Local WSL | Used by the RMS API tests (T4) and the in-process extraction tests (T5) |
 | Ruff | Linting and format checks | Local WSL | Configured in `pyproject.toml` |
 | Git and GitHub | Version control, feature branches and pull requests | Local WSL and GitHub | In use |
@@ -148,7 +150,7 @@ checksums are verified against the manifest after transfer.
 | Layer | Responsibility | Example output | Status |
 |---|---|---|---|
 | Bronze | Keeps original source values for all six datasets. Adds `_batch_id`, `_source_system`, `_source_file`, `_ingestion_timestamp` and a stable `_source_row_position`. Skips identical deliveries on replay and rejects changed content under an existing batch ID. | `bronze.documents` with raw DMS rows and batch metadata | Implemented (T6); verified on Databricks by the owner |
-| Silver | Trims and standardizes values, parses dates, flattens event details, deduplicates, validates, flags business exceptions and reconciles systems. | `silver.documents` with `owner_flag`, `silver.quarantine_records`, `silver.reconciliation_results` | Planned (T7–T9) |
+| Silver | Trims and standardizes values, parses dates, flattens event details, deduplicates, validates, flags business exceptions and reconciles systems. | `silver.documents` with `owner_flag`, `silver.quarantine_records`, `silver.reconciliation_results` | Cleaning, validation, deduplication, quarantine and `owner_flag` implemented (T7) and verified on Databricks by the owner. Quality gates and reconciliation planned (T8–T9) |
 | Gold | Builds dimensions, facts and reporting summaries per reporting date. | `ownership_summary`, `reconciliation_summary`, `workflow_summary`, `fact_document_snapshot` | Planned (T10) |
 
 Schema names follow the default layout (`bronze`, `silver`, `gold`, `audit`) and are
@@ -156,8 +158,11 @@ configurable.
 
 ## Data Quality and Reconciliation
 
-Planned approach. Detailed rules are in sections 5, 18, 19 and 20 of the
-[architecture](docs/ARCHITECTURE.md).
+Partially implemented. T7 implements Silver validation, deduplication, quarantine with
+reason codes, `owner_flag`, version checks and per-dataset record accounting (tested
+locally and verified on Databricks by the owner). Quality gates, `audit.data_quality_results`,
+reconciliation and Gold reporting are planned (T8–T10). Detailed rules are in sections
+5, 18, 19 and 20 of the [architecture](docs/ARCHITECTURE.md).
 
 The pipeline separates **invalid source data** from **valid records that contain business
 exceptions**:
@@ -230,11 +235,14 @@ document-data-pipeline/
 ├── docs/
 │   ├── ARCHITECTURE.md        # Design v2 project specification
 │   └── runbook.md             # Setup, verification, recovery and observed results
-├── notebooks/                 # Databricks sources (T6); run in Databricks only
+├── notebooks/                 # Databricks sources (T6, T7); run in Databricks only
 │   ├── 00_preflight.py        # Notebook: namespace, volume and batch checks (no writes)
 │   ├── 01_bronze.py           # Notebook: verified, replay-safe Bronze Delta load
+│   ├── 02_silver.py           # Notebook: Silver cleaning, quarantine and current-state MERGE
 │   ├── bronze_support.py      # Module: contract, preflight, positions, replay (no Spark)
-│   └── bronze_spark.py        # Module: Spark/Delta adapter used by both notebooks
+│   ├── bronze_spark.py        # Module: Spark/Delta adapter used by both notebooks
+│   ├── silver_support.py      # Module: Silver rules, reference engine, preflight (no Spark)
+│   └── silver_spark.py        # Module: Spark compiler of the same rules, Delta writes
 ├── ingestion/
 │   ├── __main__.py, cli.py    # python -m ingestion extract|verify
 │   ├── contracts.py           # Datasets, file names, fields and Parquet schemas
@@ -256,7 +264,8 @@ document-data-pipeline/
 │       ├── test_rms_api.py, test_rms_api_settings.py  # RMS API (TestClient)
 │       ├── ingestion_support.py  # Fake MySQL, fake HTTP and in-process RMS API
 │       ├── test_ingestion_*.py   # Extraction, sources, RMS client, verify, CLI
-│       └── test_bronze_support.py  # Bronze preflight and replay logic, no Spark
+│       ├── test_bronze_support.py  # Bronze preflight and replay logic, no Spark
+│       └── test_silver_support.py  # Silver rules, accounting, replay, preflight, no Spark
 ├── .env.example               # Secret-free configuration template
 ├── .gitignore                 # Excludes .venv, credentials, generated data, local settings
 ├── CHANGELOG.md               # Notable repository changes
@@ -275,7 +284,7 @@ Planned paths and contents. Each new directory will be created with its first us
 | Path | Planned contents |
 |---|---|
 | `docs/` | Data dictionary and demo evidence (in addition to the architecture and runbook) |
-| `notebooks/` | Later notebooks: 02_silver to 06_publish |
+| `notebooks/` | Later notebooks: 03_quality to 06_publish |
 | `sql/` | Reporting and reconciliation queries |
 | `tests/` | More unit tests and small synthetic fixtures as components are built |
 
@@ -858,8 +867,8 @@ no credentials, absolute paths, generator summaries or expected answers.
 
 ## Databricks Bronze Layer
 
-**Status (T6): implemented, tested locally and verified on Databricks by the repository
-owner.** The pull request and its GitHub Actions run are pending. Setup steps, exact
+**Status (T6): implemented, tested locally, verified on Databricks by the repository
+owner and merged through PR #11.** Setup steps, exact
 parameters, verification SQL and the full results are in
 [runbook section 5](docs/runbook.md#5-databricks-bronze-t6).
 
@@ -944,6 +953,77 @@ Design:
   with their batch and row position makes every later issue traceable to one source
   line, and lets Silver and Gold be rebuilt from Bronze.
 
+## Databricks Silver Layer
+
+**Status (T7): implemented, tested locally and verified on Databricks by the repository
+owner** (Free Edition, serverless notebook compute, catalog `workspace`) for the demo
+batch and the full small faulty batch, first run and identical replay each. The GitHub
+Actions run and merge are pending. Design, widget values, run order, verification SQL,
+full results and limitations are in
+[runbook section 6](docs/runbook.md#6-databricks-silver-t7).
+
+**Bronze and Silver differ in purpose.** Bronze keeps every delivered row exactly as it
+arrived, faults included, plus batch and row-position metadata; it is append-only and
+never judged. Silver reads one Bronze batch and keeps one typed, cleaned **current row
+per business key**. Invalid rows go to quarantine with reasons, exact duplicates are
+collapsed, and business exceptions such as an inactive owner stay in Silver as flags.
+Bronze answers "what did the source send?"; Silver answers "what is the current, valid
+state, and what was wrong with the rest?"
+
+- **Notebook:** `notebooks/02_silver.py` reads one Bronze batch, checks it, cleans and
+  validates it, and merges the result into Silver Delta tables. It uses the notebook's
+  `spark` session and native PySpark only (no UDFs, `collect` or `toPandas`).
+- **One rule set, two engines:** the rules are written once as data in
+  `silver_support.py`. A pure-Python reference engine runs them in the local tests, and
+  `silver_spark.py` compiles them to Spark. Before writing, the notebook runs both engines
+  on a small synthetic probe batch (first run and replay) and stops if they disagree.
+- **Preflight:** Bronze tables exist with compatible columns, every delivery of the batch
+  is `COMPLETED` with one fingerprint, Bronze counts match the delivery metadata, the
+  session time zone is UTC, and the batch belongs to the scenario bound to the target
+  Silver namespace. Demo mode processes `departments`, `employees` and `documents`; checks
+  for the other datasets are `SKIPPED`.
+- **Isolation:** one Silver namespace holds one scenario (`workspace.silver` for the
+  demo, `workspace.silver_small` for the small faulty batch). Inside a namespace the
+  current row is chosen by business key and source update time, never by batch ID.
+- **Cleaning:** trims text, normalizes statuses and HR department aliases, parses ISO
+  dates and UTC timestamps with `try_cast` behind strict patterns, converts numbers and
+  yes/no, true/false and 1/0 Booleans, keeps legitimate nulls, and flattens activity
+  `details` into `previous_status`, `new_status` and `comments`.
+- **Deduplication:** exact duplicates are collapsed, older rows are `superseded`, the
+  latest valid row wins by update timestamp, and conflicting rows at the same latest
+  timestamp are quarantined as `CONFLICTING_TIE`.
+- **Business flags:** `owner_flag` (`MISSING_OWNER`, `INVALID_OWNER`, `INACTIVE_OWNER`,
+  `VALID`) is recomputed from the current employee state; versions get `VERSION_GAP`
+  warnings and `is_latest_version`, and `current_version` is never changed. Orphan
+  records and archive conflicts are kept for reconciliation (T9).
+- **Quarantine and accounting:** invalid rows go to `silver.quarantine_records` with
+  reason codes and their original payload. Every dataset must balance
+  `received = accepted + duplicate + superseded + rejected`; runs are logged in
+  `audit.silver_runs`.
+- **Writes and replay:** SQL `MERGE` by business key with change detection; quarantine is
+  insert-only. Bronze is never modified. Replaying the same batch inserts and updates
+  nothing.
+
+**Owner-verified results** (they match the results derived locally beforehand):
+
+| Batch → Silver schema | Received | Accepted | Duplicate | Superseded | Rejected | Warning rows | First run: inserted | Replay: inserted / updated |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `demo-live-001` → `workspace.silver` | 9 | 9 | 0 | 0 | 0 | 2 | 9 | 0 / 0 |
+| `small-faulty-live-001` → `workspace.silver_small` | 9,610 | 9,608 | 1 | 0 | 1 | 3 | 9,608 | 0 / 0 |
+
+- **Demo:** DOC001 `INACTIVE_OWNER` (DEP001) and DOC003 `MISSING_OWNER` (DEP002), exactly
+  two active ownership exceptions; DOC002 and DOC004 `VALID`; no quarantine rows.
+- **Full:** ownership `VALID` 998, `INACTIVE_OWNER` 1 (DOC000005), `MISSING_OWNER` 1
+  (DOC000006). One quarantine row: REC000007 (`INVALID_DATE`, `retention_end_date =
+  2027-02-30`, original JSON line kept). ACT0000001 appears once among 5,000 distinct
+  activities. DOC000002 has versions 1, 3 and 4, with `VERSION_GAP` on version 3 and
+  version 4 latest. Activity details are flattened.
+- **Replays:** both inserted and updated nothing and added no quarantine rows. The demo
+  schema still held its 4 documents after the full run.
+- **Not verified live:** recovery from an interrupted run, the scale profile, several
+  batches of one scenario and concurrent runs. Reconciliation of the preserved orphan
+  and archive-conflict rows is T9.
+
 ## Testing and Code Quality
 
 - **pytest** runs the automated tests in `tests/`.
@@ -974,7 +1054,10 @@ a fake MySQL connection, scripted HTTP responses and the real RMS API called in-
 so they need no database, running server or network either. The Bronze tests
 (`test_bronze_support.py`) run the notebook logic against batches built in temporary
 folders and an in-memory store. They need no Spark, Delta or Databricks, and they do not
-stand in for a Databricks run.
+stand in for a Databricks run. The Silver tests (`test_silver_support.py`) run the
+Silver rules through the pure-Python reference engine, including the real extraction and
+Bronze reader chain for the demo and small batches, replay and preflight. They need no
+Spark either, and they are not a Databricks run.
 
 The MySQL integration tests in `tests/integration/` are skipped unless
 `RUN_MYSQL_INTEGRATION=1` is set, so `python -m pytest` reports them as skipped, not
@@ -1021,8 +1104,10 @@ shows the latest result on `main`.
   locally with 2 / 3 / 4 records).
 - **Bronze:** that batch was uploaded to Databricks by hand and loaded into Bronze, and
   an identical replay inserted zero rows (T6, owner-verified).
-- **Silver and Gold:** not built, so the `INACTIVE_OWNER` flag and the ownership report
-  below have not been produced.
+- **Silver:** `02_silver` ran on Databricks for that batch (T7, owner-verified): four
+  current documents, DOC001 `INACTIVE_OWNER` and DOC003 `MISSING_OWNER`, and an identical
+  replay inserted and updated nothing.
+- **Gold:** not built, so the ownership report below has not been produced.
 
 The first demo uses three source datasets (`departments` and `employees` from EMS CSV,
 `documents` from DMS MySQL). It runs a small deterministic fixture through manual upload
@@ -1070,12 +1155,14 @@ Expected results:
 | T3 | Deterministic synthetic data generator and linked fixtures | Completed (merged, PR #8) |
 | T4 | Mock RMS FastAPI: pagination, timestamp filters, document lookup | Completed (merged, PR #9) |
 | T5 | Source extraction, batch manifests and independent verification | Completed (merged, PR #10) |
-| T6 | Databricks batch preflight and Bronze loads | Current: implemented and verified on Databricks by the owner (demo and full small batch, first run and replay); pull request and merge pending |
-| T7–T10 | Silver, data quality, reconciliation and Gold reports | Planned |
+| T6 | Databricks batch preflight and Bronze loads | Completed (verified on Databricks by the owner; merged, PR #11) |
+| T7 | Databricks Silver: cleaning, validation, deduplication, quarantine, owner flags | Current: implemented and verified on Databricks by the owner (demo and full small batch, first run and replay); GitHub Actions run and merge pending |
+| T8–T10 | Data quality gates, reconciliation and Gold reports | Planned |
 | T11–T14 | Incremental runs, failure recovery, measured optimization and reproducible demo guide | Planned |
 
-Phase 0 checked the environment and individual tools only. Bronze ingestion now runs on
-Databricks, but the end-to-end pipeline (Silver, Gold and publication) has not been built.
+Phase 0 checked the environment and individual tools only. Bronze and Silver run on
+Databricks, but quality gates, reconciliation, Gold and publication have not been built,
+so the end-to-end pipeline is not complete.
 
 ## Documentation
 

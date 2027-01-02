@@ -10,12 +10,15 @@ their real results recorded here.
 - the synthetic data generator (T3)
 - the RMS mock API (T4)
 - source extraction into verified batches (T5, merged through PR #10)
-- the Databricks Bronze notebooks (T6, section 5)
+- the Databricks Bronze notebooks (T6, section 5, merged through PR #11)
+- the Databricks Silver notebook (T7, section 6; GitHub Actions run and merge pending)
 
 The T6 Bronze load has been run on Databricks by the repository owner for the demo batch
 and the full six-dataset small batch, including an identical replay of each (section
-5.13). Silver, Gold and the rest of the pipeline have not been built yet; later layers
-will add their own sections.
+5.13). The T7 Silver notebook has been run on Databricks by the repository owner for the
+same two batches, again with an identical replay of each (section 6.17). Quality gates
+(T8), reconciliation (T9), Gold (T10) and the rest of the pipeline have not been built;
+later layers will add their own sections.
 
 ## 1. DMS MySQL schema (T2)
 
@@ -1330,7 +1333,7 @@ Never expose the laptop's MySQL or API publicly; Databricks cannot reach WSL `lo
 owner.** Both batches (`demo-live-001`, three datasets, and `small-faulty-live-001`, six
 datasets) passed preflight, loaded with counts equal to the manifest, and inserted zero
 rows on an identical replay. The owner's results are in 5.13; what is still unverified is
-in 5.14. The pull request, its GitHub Actions run and the merge are still to come.
+in 5.14. T6 was merged through pull request #11.
 
 Three kinds of evidence appear in this section and are kept apart:
 
@@ -2078,7 +2081,7 @@ reconciliation work (T7–T9, 5.12).
 | Automated transfer from WSL to the volume | Not implemented; transfer is manual by design |
 | Silver, data quality, reconciliation, Gold, publication (T7 onwards) | Not implemented |
 | End-to-end pipeline, including the section 9 first demo through Gold | Not complete. Only its Bronze part has run |
-| T6 pull request, GitHub Actions run for T6, merge | Pending |
+| T6 pull request and merge | Done: merged through PR #11 |
 
 The `00_preflight` check table and the `01_bronze` summary were observed in the notebooks
 and are summarized above; their full printed output is not stored in the repository,
@@ -2102,3 +2105,782 @@ because notebook output is never committed.
 | `INCONSISTENT` | Rows of a completed batch were changed or removed outside the notebook. Investigate before any rerun |
 | Spark error about message or relation size during an append | Lower `chunk_size`, e.g. to 1000 |
 | The run stopped mid-load | Rerun `01_bronze` with the same values. By design, datasets report `RECOVERED` and no row is duplicated. Covered by local tests only; not yet exercised on Databricks (5.14) |
+
+## 6. Databricks Silver (T7)
+
+**Status: implemented, tested locally, and run on Databricks by the repository owner.**
+The owner ran `02_silver` for the demo batch `demo-live-001` and the full small faulty
+batch `small-faulty-live-001`: a first run and an identical replay of each, on Databricks
+Free Edition serverless notebook compute, with SQL checks in a Serverless Starter SQL
+Warehouse. The observed results (6.17) match the locally derived expected results
+(6.15) exactly. The GitHub Actions run and the merge are pending.
+
+Not observed on Databricks: recovery from an interrupted run, the scale profile, several
+batches of one scenario, and concurrent runs (6.18).
+
+| Label | Meaning |
+|---|---|
+| **Local automated tests** | `pytest` on WSL: `tests/unit/test_silver_support.py`, reference engine only, no Spark or Delta |
+| **Expected** | Derived locally from the reference engine and the fixture contracts, before the live runs |
+| **Owner-verified** | Run by the repository owner on Databricks; recorded in 6.17 |
+| **Suggested** | A query or step whose result has not been recorded |
+
+### 6.1 Purpose and boundaries
+
+`notebooks/02_silver.py` reads one completed Bronze batch and maintains the Silver tables
+of one scenario:
+
+- it cleans, types and validates the rows;
+- it collapses exact duplicates and keeps the latest valid current row per business key;
+- it quarantines invalid rows with reason codes;
+- it flags ownership and reference exceptions without rejecting the row;
+- it accounts for every received row: `received = accepted + duplicate + superseded +
+  rejected`.
+
+Out of scope, by task:
+
+| Not in T7 | Task |
+|---|---|
+| Full quality framework, `audit.data_quality_results`, the 5% gate, publication blocking | T8 |
+| Reconciliation: `MISSING_RMS`, `MISSING_DMS`, `ARCHIVE_CONFLICT`, `VERSION_MISMATCH`, approval sequences (`INVALID_SEQUENCE`), `silver.reconciliation_results` | T9 |
+| Gold dimensions, facts and reports; use of `reporting_date` | T10 |
+| Watermarks, overlap windows, late events, hard-delete detection | T11 |
+| Publication records, failure recovery framework, `audit.ingestion_audit` | T12 |
+
+### 6.2 Files and the two engines
+
+| File | Import as | Role |
+|---|---|---|
+| `notebooks/02_silver.py` | Databricks notebook | Widgets, preflight, engine self-check, transform, write |
+| `notebooks/silver_support.py` | Python workspace file | The rules as data, reason codes, preflight decisions, accounting, and a pure-Python reference engine. No Spark; covered by local pytest |
+| `notebooks/silver_spark.py` | Python workspace file | Compiles the same rules into Spark expressions; Delta reads and `MERGE` writes. Databricks only |
+| `notebooks/bronze_support.py` | Python workspace file (already imported for T6) | Batch contract, Bronze column layout, identifier checks; reused, not changed |
+
+The rules are written once (`silver_support.DATASETS`): fields, types, required flags,
+allowed statuses, row checks and reason codes, business keys and update-time columns.
+Spark and the reference engine both read them. Only the primitive conversions (trim,
+date, timestamp, integer, boolean, JSON details) and the set operations (windows, joins)
+exist twice. To connect the two, `02_silver` first runs both engines on a small
+synthetic probe batch (`PROBE_INPUTS`, IDs starting with `P`), once as a first run and
+once as a replay, and stops before any write if the Spark result differs from the
+reference. The probe is never written to a table.
+
+### 6.3 Table mapping
+
+| Silver table | Bronze input (one batch) | Key | Current row chosen by | Added columns |
+|---|---|---|---|---|
+| `departments` | `bronze.departments` (CSV text) | `department_id` | `last_updated` | `warning_codes` |
+| `employees` | `bronze.employees` (CSV text) | `employee_id` | `last_updated` | `warning_codes` |
+| `documents` | `bronze.documents` (Parquet types) | `document_id` | `updated_date` | `owner_flag`, `warning_codes` |
+| `document_versions` | `bronze.document_versions` (Parquet types) | `version_id`; also unique `(document_id, version_number)` | history, no update time | `is_latest_version`, `warning_codes` |
+| `records` | `bronze.records` (JSON Lines text) | `record_id`; also unique `document_id` | `last_updated` | `warning_codes` (always empty in T7) |
+| `document_activities` | `bronze.document_activities` (JSON Lines text) | `activity_id` | events, no update time | `previous_status`, `new_status`, `comments` replace `details`; `warning_codes` |
+| `quarantine_records` | rejected rows of all datasets | `(batch_id, dataset, source_file, source_row_position)` | insert only | see 6.9 |
+| `<audit>.silver_runs` | run log | `run_id`, `dataset`, `status` | append only | see 6.9 |
+
+Every dataset table has the section 3 fields with typed dates (`DATE`), timestamps
+(`TIMESTAMP`, UTC, microseconds), `INT`, `BIGINT` and `BOOLEAN`, followed by
+`warning_codes ARRAY<STRING>` and the lineage columns `batch_id`, `source_system`,
+`source_file`, `source_row_position` and `silver_run_id`, the run that last inserted or
+changed the row.
+
+Dependency order (section 16): departments, employees, documents, document_versions,
+records, document_activities. Demo mode processes the first three only; the other
+three Silver tables are not created or touched.
+
+### 6.4 Batch and scenario isolation
+
+- **Reading:** Silver reads only the Bronze rows with the requested `_batch_id` and the
+  delivered `_source_file`. The other batch in the same Bronze tables is never read.
+- **Writing:** one Silver namespace (catalog + silver schema + table prefix) holds the
+  current state of one scenario, identified by the batch's profile and variant from
+  `bronze_deliveries`. The run log records the namespace, and preflight refuses a batch
+  of another scenario (`silver.namespace FAIL`).
+- **Layout used here:**
+
+  | Scenario | Bronze batch | Silver namespace |
+  |---|---|---|
+  | demo / clean (section 9 fixture) | `demo-live-001` | `workspace.silver` (the default layout of the section 9 query) |
+  | small / faulty | `small-faulty-live-001` | `workspace.silver_small` |
+
+- **Why not key on the batch ID:** inside a namespace the current row is chosen by
+  business key and source update time only (section 5). A later batch of the same
+  scenario updates, supersedes or conflicts with the rows already there; it does not
+  create a second copy of a key. The batch ID is kept as lineage.
+- **Why separate namespaces:** the demo and the small fixture are two unrelated
+  synthetic organisations. Putting both in one namespace would let a demo employee
+  decide a small document's `owner_flag` or current row. Separate namespaces make that
+  impossible without adding a scenario column to every key.
+- The audit run log is shared; every row names its namespace, batch and run.
+- **Owner-verified:** after the full small batch was processed into
+  `workspace.silver_small`, `workspace.silver.documents` still held the four demo
+  documents.
+
+### 6.5 Transformation rules
+
+Conversions (identical in both engines; patterns in `silver_support.py`):
+
+| Kind | Rule | Invalid value |
+|---|---|---|
+| Text | Trim spaces, tabs and line breaks; an empty result is NULL. IDs keep their exact characters and leading zeroes | — |
+| Status | Trim and upper-case, then check the section 18 list: departments `ACTIVE`, `INACTIVE`; employees `ACTIVE`, `RESIGNED`, `TERMINATED`; documents `DRAFT`, `PENDING`, `ACTIVE`, `EXPIRED`, `ARCHIVED` | `INVALID_STATUS` |
+| Code | Trim and upper-case, not validated: `classification`, `archive_status`, `activity_type`, `previous_status`, `new_status` | — |
+| Department name | Whole-name HR aliases (`Human Resources`, `Human Resource`, `H.R.`) become `HR` (project assumption) | — |
+| Date | `YYYY-MM-DD` and a real calendar date (`try_cast`) | `INVALID_DATE` |
+| Timestamp | `YYYY-MM-DDTHH:MM:SS[.ffffff]` with `Z` or `+00:00` only; microseconds kept | `INVALID_TIMESTAMP` |
+| Integer | Optional minus and digits, in `INT` or `BIGINT` range | `INVALID_INTEGER` |
+| Boolean | `true`/`false`, `yes`/`no`, `1`/`0`, any case, trimmed | `INVALID_BOOLEAN` |
+| Details | A JSON object, flattened to `previous_status`, `new_status`, `comments`; NULL details give three NULLs | `INVALID_DETAILS` |
+| Parquet values | Already typed by the DMS export: passed through; strings trimmed | — |
+
+The session time zone is set to UTC by the notebook, and preflight checks it, so
+timestamps parse and convert to dates in UTC. No cast can stop the job on bad data:
+every parse is `try_cast` behind a strict pattern.
+
+Row checks, each with its reason code (checked only when the values parsed):
+
+| Dataset | Rejected when | Reason |
+|---|---|---|
+| all | primary ID missing | `MISSING_PRIMARY_ID` |
+| all | a mandatory field missing | `MISSING_REQUIRED_FIELD` |
+| employees | `exit_date` before `joining_date` | `EXIT_BEFORE_JOINING` |
+| documents | `expiry_date` before the UTC date of `created_date` | `EXPIRY_BEFORE_CREATION` |
+| documents, versions | `current_version` / `version_number` ≤ 0 | `NONPOSITIVE_VERSION` |
+| documents, versions | `file_size_kb` < 0 | `NEGATIVE_SIZE` |
+| records | `retention_years` ≤ 0 | `NONPOSITIVE_RETENTION` |
+| records | `retention_end_date` before `retention_start_date` | `INVERTED_RETENTION_DATES` |
+
+Optional fields that may legitimately be NULL: `department_head_id`, `exit_date`,
+`owner_id`, `expiry_date`, `change_description`, `workflow_id` and the three detail
+fields.
+
+Warnings keep the row accepted (`warning_codes`), recomputed from the full current
+state on every run:
+
+| Dataset | Warning |
+|---|---|
+| departments | `UNKNOWN_DEPARTMENT_HEAD`: head not a current Silver employee |
+| employees | `UNKNOWN_DEPARTMENT` |
+| documents | `UNKNOWN_DEPARTMENT` (plus `owner_flag`, 6.7) |
+| document_versions | `MISSING_PARENT_DOCUMENT`, `VERSION_GAP`, `UNKNOWN_MODIFIER` |
+| document_activities | `UNKNOWN_DOCUMENT`, `UNKNOWN_VERSION` (no such document and version in Silver), `UNKNOWN_ACTOR` |
+
+Activity event time is validated by parsing only. Approval sequences are T9.
+
+### 6.6 Deduplication and current rows
+
+Decisions, in this order, for the rows of one dataset in one batch:
+
+1. **Invalid row** (any reason above): `REJECTED`, quarantined.
+2. **Exact duplicate**: valid rows with identical business values after conversion
+   (metadata such as ingestion time and position excluded). The lowest
+   `source_row_position` is kept; the others are `DUPLICATE`. This is deterministic
+   (`row_number` ordered by position), unlike `dropDuplicates`.
+3. **Per business key, with an update-time column:** rows older than the newest are
+   `SUPERSEDED`. Two or more *different* rows at the newest time are a **conflicting
+   tie**: all of them are `REJECTED` with `CONFLICTING_TIE`, and no winner is guessed.
+   For versions and activities (no update time), two different rows under one ID are a
+   conflicting tie.
+4. **Compare the winner with the current Silver row of its key:** none → insert; older →
+   update; same time and same values → unchanged (accepted, as section 19 requires for
+   replays); same time and other values → `REJECTED` tie; newer → `SUPERSEDED`. For
+   versions and activities, equal values are unchanged and other values are a tie.
+5. **Secondary uniqueness:** an incoming winner that would give a document a second
+   registration (`DUPLICATE_DOCUMENT_REGISTRATION`) or a second row for the same
+   document and version number (`DUPLICATE_VERSION_NUMBER`) is `REJECTED`, together
+   with the other incoming rows sharing that value.
+
+Documented behaviour:
+
+- **Invalid latest row:** it is rejected before current rows are chosen, so the latest
+  *valid* row of the batch becomes current, or the existing Silver row stays. Silver
+  then shows older but valid data, and the rejection is visible in the quarantine.
+- **Conflicting tie:** the existing Silver row for that key, if any, stays unchanged.
+- **Previously valid rows:** rows already in Silver are never deleted. A key missing from
+  a later batch keeps its last current row (deletion detection is T11).
+
+### 6.7 Ownership
+
+`owner_flag` on every current document, evaluated against the current Silver employees:
+
+| Condition | Flag |
+|---|---|
+| `owner_id` is NULL | `MISSING_OWNER` |
+| `owner_id` is not a current Silver employee (unknown, or the employee row was quarantined) | `INVALID_OWNER` |
+| employee is `RESIGNED` or `TERMINATED` | `INACTIVE_OWNER` |
+| otherwise (`ACTIVE`) | `VALID` |
+
+The document stays in Silver in every case; only invalid source values are quarantined.
+
+`owner_flag` is a column of its own and is **not** one of the `warning_codes`. On a
+document, `warning_codes` holds only reference warnings (`UNKNOWN_DEPARTMENT`). The run
+log's `warning_rows` counts a document when `owner_flag` is not `VALID` **or**
+`warning_codes` is not empty. So the two demo warning rows are DOC001
+(`INACTIVE_OWNER`) and DOC003 (`MISSING_OWNER`), both with empty `warning_codes`. To find
+ownership exceptions, filter on `owner_flag`, not on `warning_codes`.
+The flag is recomputed for all documents on every run, so an employee who resigns in a
+later batch changes the flag of an unchanged document (the document row is updated,
+its lineage still points to the batch that delivered it).
+
+### 6.8 Versions
+
+- Every valid version row is kept; no version is created, renumbered or removed, and
+  `documents.current_version` is never changed.
+- `is_latest_version` is true for the highest valid `version_number` of the document in
+  Silver.
+- `VERSION_GAP` is set on a version whose predecessor number is missing: for versions
+  1, 3, 4 it is on version 3. A history starting above 1 flags its first version.
+- `MISSING_PARENT_DOCUMENT` when the document is not a current Silver document.
+- `VERSION_MISMATCH` (current version ≠ highest valid version) is a T9 reconciliation
+  rule.
+
+### 6.9 Quarantine and accounting
+
+`<silver>.quarantine_records`, one row per rejected source row, whatever the number of
+reasons:
+
+| Column | Type | Meaning |
+|---|---|---|
+| `run_id` | STRING | First run that quarantined the row |
+| `batch_id`, `source_system`, `source_file`, `source_row_position` | STRING, STRING, STRING, BIGINT | Where the row came from |
+| `dataset` | STRING | Silver dataset |
+| `key_field`, `business_key` | STRING | Key name and trimmed value; NULL when the ID is missing (the position identifies the row) |
+| `reason_codes` | ARRAY<STRING> | Sorted, distinct reason codes |
+| `payload_format` | STRING | `JSONL_LINE`, `CSV_FIELDS_JSON` or `PARQUET_ROW_JSON` |
+| `original_payload` | STRING | JSON Lines: the original line. CSV: the untrimmed fields as a JSON object. Parquet: the typed row as JSON, timestamps in UTC with microseconds |
+| `quarantined_utc` | TIMESTAMP | Run time |
+
+The quarantine is insert-only by `(batch_id, dataset, source_file,
+source_row_position)`, so a replay adds nothing.
+
+`<audit>.silver_runs`: a `STARTED` event per run (`dataset = ALL`), a `COMPLETED` event
+per dataset with the counts, then `COMPLETED` (or `FAILED` with a sanitized error) for
+`ALL`. Counts per dataset:
+
+| Column | Meaning |
+|---|---|
+| `received` | Bronze rows of this batch and file |
+| `accepted` | Current rows from this batch (inserted, updated or unchanged); warnings included |
+| `duplicate` | Exact duplicates collapsed |
+| `superseded` | Valid rows older than the current row |
+| `rejected` | Quarantined rows |
+| `warning_rows` | Accepted rows with a warning or a non-`VALID` owner flag |
+| `inserted`, `updated`, `unchanged` | Rows of the Silver table after the write, compared with before (flag changes count as updates) |
+| `quarantine_inserted` | New quarantine rows |
+
+Before writing, the notebook stops if `received ≠ accepted + duplicate + superseded +
+rejected`, if `received` differs from the verified Bronze count, or if a key would not be
+unique.
+
+Warning versus rejection, as counted:
+
+| Outcome | Where the row goes | Counted as | Example (owner-verified) |
+|---|---|---|---|
+| Valid, no exception | Silver table | `accepted` | most rows |
+| Valid with a business exception or reference warning | Silver table, with `owner_flag` or `warning_codes` | `accepted`, and also `warning_rows` | DOC000005 `INACTIVE_OWNER`; VER0000005 `VERSION_GAP` |
+| Exact duplicate | Not stored a second time | `duplicate` | the second ACT0000001 |
+| Older valid row of a key | Not current; not stored | `superseded` | none in these batches |
+| Invalid source value | `quarantine_records` only, never the Silver table | `rejected` | REC000007 `INVALID_DATE` |
+
+`warning_rows` is a subset of `accepted`, not a fifth category, so it is not part of
+the balance.
+
+### 6.10 Writes, replay and partial failure
+
+- Missing tables are created with the writer's default mode (no explicit mode string),
+  then changed only with `MERGE`:
+  - **datasets:** match on the business key; update only when a value differs; insert
+    new keys; never delete;
+  - **quarantine:** insert when not already present.
+- Existing tables must be Delta with exactly the expected columns, or nothing is written.
+- Bronze tables are only read.
+- **Replay** of an identical batch produces the same logical state: every row is
+  classified as before, `inserted = updated = 0` and `quarantine_inserted = 0`.
+- **Why a replay changes nothing** (from `SparkSilverStore.merge_state`):
+  - the dataset `MERGE` matches target and source on the business key;
+  - its `WHEN MATCHED` clause has the condition `NOT (t.c <=> s.c)` over every data
+    column (business values, derived flags, `warning_codes` and lineage). `<=>` is
+    null-safe equality, so a NULL compared with a NULL counts as equal;
+  - an identical replay produces the same current state, so no matched row satisfies
+    the condition and `updated = 0`; every key already exists, so `inserted = 0`;
+  - `silver_run_id` is written only on insert or update, so unchanged rows keep the ID
+    of the run that last changed them.
+- **Why the quarantine does not grow** (`merge_quarantine`): the `MERGE` matches on
+  `(batch_id, dataset, source_file, source_row_position)` and has only `WHEN NOT
+  MATCHED THEN INSERT *`. A row already quarantined is matched and left as it was,
+  including its first `run_id`, so a replay inserts 0.
+- **Owner-verified:** both replays reported `inserted = 0`, `updated = 0` and
+  `quarantine_inserted = 0` (6.17).
+- **Not atomic across tables.** Quarantine first, then each dataset in dependency order,
+  each followed by a stored-count and uniqueness check and a `COMPLETED` event. If the run
+  stops midway, rerun it with the same widgets (a new `run_id` is generated). Because each
+  step is a deterministic merge towards the same state, the rerun completes the missing
+  tables and leaves finished ones unchanged. This recovery path is designed and
+  locally reasoned about. It has not been tested on Databricks, and no local test
+interrupts a write: the local tests cover complete replays with the reference engine
+only (6.18).
+- One run at a time per namespace; there is no lock.
+
+### 6.11 Required resources and permissions
+
+In addition to the T6 resources (section 5.2):
+
+```sql
+SHOW SCHEMAS IN workspace;
+
+-- Create only what is missing, after confirming you are allowed to:
+CREATE SCHEMA IF NOT EXISTS workspace.silver;        -- demo scenario
+CREATE SCHEMA IF NOT EXISTS workspace.silver_small;  -- small faulty scenario
+```
+
+| Object | Privileges |
+|---|---|
+| `workspace` catalog | `USE CATALOG` |
+| `workspace.bronze` | `USE SCHEMA`, `SELECT` |
+| `workspace.audit` | `USE SCHEMA`, `SELECT` (reads `bronze_deliveries`), `CREATE TABLE`, `MODIFY` (writes `silver_runs`) |
+| `workspace.silver`, `workspace.silver_small` | `USE SCHEMA`, `CREATE TABLE`, `SELECT`, `MODIFY` |
+
+**Owner-verified:** both schemas exist in the owner's workspace and received the
+verified runs (6.17).
+
+The notebook creates tables only, never schemas. If creating schemas is not allowed,
+map `silver` to another authorized schema per scenario, or use one schema with different
+`table_prefix` values. The prefix then also applies to the Bronze and audit table names,
+as in T6, so it works only if Bronze was loaded with the same prefix.
+
+### 6.12 Import the notebook and modules
+
+Add three files to the same workspace folder that already holds the T6 sources (manual
+workspace import, as used for T6):
+
+| File | Import as |
+|---|---|
+| `02_silver.py` | Databricks notebook |
+| `silver_support.py` | Python workspace **file** |
+| `silver_spark.py` | Python workspace **file** |
+
+`bronze_support.py` must be in that folder too: both Silver modules import it. After any
+change to these files in the repository, import them again; imported copies do not update
+themselves. Attach serverless compute.
+
+**Owner-verified:** the three files were imported by hand into the folder that holds the
+T6 sources, next to `bronze_support.py`. `02_silver` ran on serverless compute without
+import errors.
+
+### 6.13 Widget values
+
+```text
+# demo-live-001 (demo profile, three datasets) -> workspace.silver
+catalog         workspace
+schema_mapping  {"bronze":"bronze","silver":"silver","audit":"audit"}
+profile         demo
+batch_id        demo-live-001
+reporting_date  2026-12-30
+table_prefix    (empty)
+run_id          (empty: a new ID is generated per run)
+
+# small-faulty-live-001 (small profile, faulty variant, six datasets) -> workspace.silver_small
+catalog         workspace
+schema_mapping  {"bronze":"bronze","silver":"silver_small","audit":"audit"}
+profile         small
+batch_id        small-faulty-live-001
+reporting_date  2026-12-30
+table_prefix    (empty)
+run_id          (empty)
+```
+
+`reporting_date` is validated now and used from T10. A non-empty `run_id` must be 32
+lowercase hexadecimal characters and never used before.
+
+### 6.14 Run order
+
+1. Create the two schemas (6.11) and import the files (6.12).
+2. **Demo, first run:** open `02_silver`, run the first cells to create the widgets,
+   enter the demo values (6.13), then **Run all**. Check that the preflight table shows
+   no FAIL, the engine self-check passes, and the printed accounting matches 6.15.
+3. **Demo, replay:** **Run all** again with the same values. Expect the same
+   classification with `inserted = updated = quarantine_inserted = 0`.
+4. Run the demo queries of 6.16.
+5. **Full small faulty, first run:** change the widgets to the small values (6.13) and
+   **Run all**.
+6. **Full, replay:** **Run all** again.
+7. Run the full-batch queries of 6.16, and record everything in 6.17.
+
+Running the small batch with the demo `schema_mapping` (or the reverse) fails preflight
+with `silver.namespace FAIL`, by design.
+
+### 6.15 Expected results
+
+Derived locally, before the live runs, by running the reference engine over the live
+batches' extracted files through the T6 reader. The owner-verified results in 6.17
+match every figure below.
+
+`demo-live-001` → `workspace.silver`:
+
+| dataset | received | accepted | duplicate | superseded | rejected | warning_rows |
+|---|---:|---:|---:|---:|---:|---:|
+| departments | 2 | 2 | 0 | 0 | 0 | 0 |
+| employees | 3 | 3 | 0 | 0 | 0 | 0 |
+| documents | 4 | 4 | 0 | 0 | 0 | 2 |
+
+- `owner_flag`: DOC001 `INACTIVE_OWNER`, DOC002 `VALID`, DOC003 `MISSING_OWNER`, DOC004
+  `VALID` (archived, so no active exception).
+- Section 9 query: DEP001 `INACTIVE_OWNER` 1, DEP002 `MISSING_OWNER` 1.
+- No quarantine rows.
+- First run: inserted 2 / 3 / 4. Replay: inserted 0, updated 0, unchanged 2 / 3 / 4.
+
+`small-faulty-live-001` → `workspace.silver_small`:
+
+| dataset | received | accepted | duplicate | superseded | rejected | warning_rows | Silver rows |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| departments | 10 | 10 | 0 | 0 | 0 | 0 | 10 |
+| employees | 100 | 100 | 0 | 0 | 0 | 0 | 100 |
+| documents | 1,000 | 1,000 | 0 | 0 | 0 | 2 | 1,000 |
+| document_versions | 2,499 | 2,499 | 0 | 0 | 0 | 1 | 2,499 |
+| records | 1,000 | 999 | 0 | 0 | 1 | 0 | 999 |
+| document_activities | 5,001 | 5,000 | 1 | 0 | 0 | 0 | 5,000 |
+| **Total** | **9,610** | **9,608** | **1** | **0** | **1** | **3** | **9,608** |
+
+Fault outcomes (from the fault manifest; T9 items only preserved):
+
+| Fault | Expected Silver outcome |
+|---|---|
+| DOC000005, resigned owner | Kept, `owner_flag = INACTIVE_OWNER` |
+| DOC000006, null owner | Kept, `owner_flag = MISSING_OWNER` |
+| ACT0000001 twice | One Silver event; one `duplicate` |
+| REC000007, `2027-02-30` | Quarantined, `reason_codes = [INVALID_DATE]`, original JSON line kept |
+| DOC000002, version 2 missing | Versions 1, 3, 4 kept; version 3 (VER0000005) has `VERSION_GAP`; version 4 is latest; `current_version` stays 4 |
+| DOC000010, no registration | No `records` row (reported by T9) |
+| REC001001 / DOC001001, RMS only | Kept in `records` (reported by T9) |
+| DOC000014, ACTIVE vs ARCHIVED | Both values kept: `documents.document_status = ACTIVE`, `records.archive_status = ARCHIVED` (reported by T9) |
+
+No other issue was found in the live batches: every other row passed every rule, and
+there are no other owner exceptions or warnings. `VER0002501` (version 0) and
+`VER0002502` (negative size) exist only in the generator's test extracts; the local
+tests confirm their rejection (`NONPOSITIVE_VERSION`, `NEGATIVE_SIZE`). They are not in
+the live batch.
+
+### 6.16 Verification SQL
+
+Read-only queries for the SQL Editor. The owner ran checks that cover the results
+recorded in 6.17: tables, row counts, ownership, quarantine, deduplication, version
+history, flattened details, isolation and Delta format. The queries below reproduce
+those checks. Queries marked *(suggested)* were not part of the recorded evidence.
+
+**Both scenarios**
+
+```sql
+SHOW TABLES IN workspace.silver;        -- departments, employees, documents, quarantine_records
+SHOW TABLES IN workspace.silver_small;  -- six datasets and quarantine_records
+DESCRIBE DETAIL workspace.silver.documents;        -- format = delta
+DESCRIBE DETAIL workspace.silver_small.documents;  -- format = delta
+
+-- Isolation: each namespace holds only its own batch; demo still 4 documents.
+SELECT 'silver' AS namespace, batch_id, COUNT(*) AS documents
+FROM workspace.silver.documents GROUP BY batch_id
+UNION ALL
+SELECT 'silver_small', batch_id, COUNT(*)
+FROM workspace.silver_small.documents GROUP BY batch_id;
+
+-- (suggested) Run log: every dataset balances; replays insert and update nothing.
+-- The recorded accounting in 6.17 comes from the notebook's printed summary.
+SELECT batch_id, run_id, dataset, status, received, accepted, duplicate, superseded,
+       rejected, warning_rows, inserted, updated, unchanged, quarantine_inserted,
+       received = accepted + duplicate + superseded + rejected AS balanced, event_utc
+FROM workspace.audit.silver_runs
+ORDER BY event_utc;
+```
+
+**Demo (`workspace.silver`)**
+
+```sql
+-- Architecture section 9 query: DEP001 INACTIVE_OWNER 1, DEP002 MISSING_OWNER 1.
+SELECT department_id, owner_flag, COUNT(*) AS affected_documents
+FROM workspace.silver.documents
+WHERE document_status = 'ACTIVE' AND owner_flag <> 'VALID'
+GROUP BY department_id, owner_flag
+ORDER BY department_id, owner_flag;
+
+SELECT document_id, department_id, owner_id, document_status, owner_flag,
+       batch_id, source_row_position, silver_run_id
+FROM workspace.silver.documents
+ORDER BY document_id;
+```
+
+**Full small faulty (`workspace.silver_small`)**
+
+```sql
+-- Row counts: 10 / 100 / 1000 / 2499 / 999 / 5000.
+SELECT 'departments' AS dataset, COUNT(*) AS silver_rows FROM workspace.silver_small.departments
+UNION ALL SELECT 'employees', COUNT(*) FROM workspace.silver_small.employees
+UNION ALL SELECT 'documents', COUNT(*) FROM workspace.silver_small.documents
+UNION ALL SELECT 'document_versions', COUNT(*) FROM workspace.silver_small.document_versions
+UNION ALL SELECT 'records', COUNT(*) FROM workspace.silver_small.records
+UNION ALL SELECT 'document_activities', COUNT(*) FROM workspace.silver_small.document_activities;
+
+-- Unique keys: every query returns no rows.
+SELECT document_id FROM workspace.silver_small.documents GROUP BY document_id HAVING COUNT(*) > 1;
+SELECT document_id, version_number FROM workspace.silver_small.document_versions
+GROUP BY document_id, version_number HAVING COUNT(*) > 1;
+SELECT document_id FROM workspace.silver_small.records GROUP BY document_id HAVING COUNT(*) > 1;
+SELECT activity_id FROM workspace.silver_small.document_activities GROUP BY activity_id HAVING COUNT(*) > 1;
+
+-- Ownership: VALID 998, INACTIVE_OWNER 1 (DOC000005), MISSING_OWNER 1 (DOC000006).
+SELECT owner_flag, COUNT(*) AS documents
+FROM workspace.silver_small.documents GROUP BY owner_flag ORDER BY owner_flag;
+
+SELECT document_id, department_id, owner_id, document_status, owner_flag, warning_codes
+FROM workspace.silver_small.documents
+WHERE owner_flag <> 'VALID'
+ORDER BY document_id;
+
+-- Quarantine: one row, REC000007 with INVALID_DATE and the original JSON line.
+SELECT dataset, business_key, reason_codes, source_system, source_file,
+       source_row_position, payload_format,
+       get_json_object(original_payload, '$.document_id') AS document_id,
+       get_json_object(original_payload, '$.retention_end_date') AS retention_end_date,
+       original_payload
+FROM workspace.silver_small.quarantine_records;
+
+-- The rejected record is not among the accepted records (expect 0).
+SELECT COUNT(*) AS accepted_copies FROM workspace.silver_small.records
+WHERE record_id = 'REC000007';
+
+-- Duplicate collapsed: 2 rows in Bronze, 1 in Silver.
+SELECT 'bronze' AS layer, COUNT(*) AS rows FROM workspace.bronze.document_activities
+WHERE _batch_id = 'small-faulty-live-001' AND activity_id = 'ACT0000001'
+UNION ALL
+SELECT 'silver', COUNT(*) FROM workspace.silver_small.document_activities
+WHERE activity_id = 'ACT0000001';
+
+SELECT COUNT(*) AS activities, COUNT(DISTINCT activity_id) AS distinct_ids
+FROM workspace.silver_small.document_activities;  -- 5000 and 5000
+
+-- Flattened details: that event, then a sample of workflow transitions.
+SELECT activity_id, workflow_id, version_number, activity_type, previous_status,
+       new_status, comments, source_row_position
+FROM workspace.silver_small.document_activities WHERE activity_id = 'ACT0000001';
+
+SELECT activity_type, previous_status, new_status, COUNT(*) AS events
+FROM workspace.silver_small.document_activities
+GROUP BY activity_type, previous_status, new_status
+ORDER BY events DESC
+LIMIT 20;
+
+-- Version gap: versions 1, 3, 4; VERSION_GAP on 3; latest is 4; 1000 latest rows in total.
+SELECT v.version_id, v.version_number, v.is_latest_version, v.warning_codes,
+       d.current_version
+FROM workspace.silver_small.document_versions AS v
+JOIN workspace.silver_small.documents AS d ON d.document_id = v.document_id
+WHERE v.document_id = 'DOC000002'
+ORDER BY v.version_number;
+
+SELECT COUNT_IF(is_latest_version) AS latest_rows,
+       COUNT_IF(array_contains(warning_codes, 'VERSION_GAP')) AS gap_rows
+FROM workspace.silver_small.document_versions;
+
+-- (suggested) Preserved for T9: no registration for DOC000010, orphan REC001001, archive conflict DOC000014.
+SELECT COUNT(*) AS registrations FROM workspace.silver_small.records
+WHERE document_id = 'DOC000010';
+SELECT record_id, document_id, archive_status FROM workspace.silver_small.records
+WHERE record_id = 'REC001001';
+SELECT d.document_id, d.document_status, r.archive_status
+FROM workspace.silver_small.documents AS d
+JOIN workspace.silver_small.records AS r ON r.document_id = d.document_id
+WHERE d.document_id = 'DOC000014';
+
+-- (suggested) Typed values: legal_hold is BOOLEAN, dates are DATE.
+SELECT legal_hold, COUNT(*) FROM workspace.silver_small.records GROUP BY legal_hold;
+DESCRIBE TABLE workspace.silver_small.records;
+
+-- (suggested) Lineage: every Silver document points at its Bronze source row (expect 0).
+SELECT COUNT(*) AS unmatched
+FROM workspace.silver_small.documents AS s
+LEFT ANTI JOIN workspace.bronze.documents AS b
+  ON b._batch_id = s.batch_id AND b._source_file = s.source_file
+ AND b._source_row_position = s.source_row_position AND b.document_id = s.document_id;
+```
+
+**Replay and Bronze unchanged** *(suggested)*
+
+```sql
+-- MERGE operation metrics of the replay: numTargetRowsInserted and
+-- numTargetRowsUpdated should be 0 (Delta may still record a commit).
+DESCRIBE HISTORY workspace.silver_small.documents;
+
+-- Bronze untouched: still 9 and 9,610 rows (query b of section 5.11), and no new
+-- Bronze commits after the T6 loads.
+DESCRIBE HISTORY workspace.bronze.documents;
+```
+
+### 6.17 Observed results
+
+**Owner-verified.** The repository owner ran these on Databricks and reported the
+results below. This document only records them.
+
+Environment:
+
+| Item | Value |
+|---|---|
+| Workspace | Databricks Free Edition |
+| Compute | Serverless notebook compute; SQL checks in a Serverless Starter SQL Warehouse |
+| Catalog | `workspace` |
+| Schemas | `workspace.bronze`, `workspace.silver` (demo), `workspace.silver_small` (full), `workspace.audit` |
+| Files | `02_silver` notebook, `silver_support.py` and `silver_spark.py`, imported by hand next to the T6 sources |
+| `reporting_date` | `2026-12-30` |
+
+Runs:
+
+| Batch | Run | `run_id` | Preflight | Engine self-check |
+|---|---|---|---|---|
+| `demo-live-001` (demo) → `workspace.silver` | First run | `5b251b4ac9ed4e79867c847a34eb2283` | Passed | Passed |
+| `demo-live-001` | Identical replay | `22df31f33ddc437a84a7974bac5c6b3d` | Passed | Passed |
+| `small-faulty-live-001` (small, faulty) → `workspace.silver_small` | First run | `e3e00a0c4e73464c9ee7b4da9ea0ad83` | Passed | Passed |
+| `small-faulty-live-001` | Identical replay | `0fc074fed978471e8ab0cf954fbae4a2` | Passed | Passed |
+
+#### Demo batch, first run
+
+| dataset | received | accepted | duplicate | superseded | rejected | warning_rows | inserted |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| departments | 2 | 2 | 0 | 0 | 0 | 0 | 2 |
+| employees | 3 | 3 | 0 | 0 | 0 | 0 | 3 |
+| documents | 4 | 4 | 0 | 0 | 0 | 2 | 4 |
+| **Total** | **9** | **9** | **0** | **0** | **0** | **2** | **9** |
+
+Quarantine inserted: 0. Balance: 9 = 9 + 0 + 0 + 0.
+
+SQL checks:
+
+- Four tables in `workspace.silver`: `departments`, `employees`, `documents`,
+  `quarantine_records`.
+- 2 departments, 3 employees, 4 distinct documents, 0 quarantine rows.
+- `DESCRIBE DETAIL workspace.silver.documents`: Delta format.
+
+| document_id | department_id | owner_id | document_status | owner_flag |
+|---|---|---|---|---|
+| DOC001 | DEP001 | EMP001 | ACTIVE | INACTIVE_OWNER |
+| DOC002 | DEP001 | EMP002 | ACTIVE | VALID |
+| DOC003 | DEP002 | NULL | ACTIVE | MISSING_OWNER |
+| DOC004 | DEP002 | EMP003 | ARCHIVED | VALID |
+
+Active ownership exceptions (architecture section 9 query): DEP001 `INACTIVE_OWNER` 1,
+DEP002 `MISSING_OWNER` 1, exactly two in total.
+
+#### Demo batch, identical replay
+
+| dataset | unchanged | inserted | updated |
+|---|---:|---:|---:|
+| departments | 2 | 0 | 0 |
+| employees | 3 | 0 | 0 |
+| documents | 4 | 0 | 0 |
+| **Total** | **9** | **0** | **0** |
+
+Quarantine inserted: 0. The two ownership warning rows were kept.
+
+#### Full small faulty batch, first run
+
+| dataset | received | accepted | duplicate | superseded | rejected | warning_rows | inserted | quarantine_inserted |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| departments | 10 | 10 | 0 | 0 | 0 | 0 | 10 | 0 |
+| employees | 100 | 100 | 0 | 0 | 0 | 0 | 100 | 0 |
+| documents | 1,000 | 1,000 | 0 | 0 | 0 | 2 | 1,000 | 0 |
+| document_versions | 2,499 | 2,499 | 0 | 0 | 0 | 1 | 2,499 | 0 |
+| records | 1,000 | 999 | 0 | 0 | 1 | 0 | 999 | 1 |
+| document_activities | 5,001 | 5,000 | 1 | 0 | 0 | 0 | 5,000 | 0 |
+| **Total** | **9,610** | **9,608** | **1** | **0** | **1** | **3** | **9,608** | **1** |
+
+Updated: 0. Balance: 9,610 = 9,608 accepted + 1 duplicate + 0 superseded + 1 rejected.
+The 3 warning rows are part of the 9,608 accepted rows.
+
+SQL checks:
+
+- Seven tables in `workspace.silver_small`: `departments`, `employees`, `documents`,
+  `document_versions`, `records`, `document_activities`, `quarantine_records`.
+- `DESCRIBE DETAIL workspace.silver_small.documents`: Delta format.
+- Ownership: `VALID` 998, `INACTIVE_OWNER` 1, `MISSING_OWNER` 1.
+
+  | document_id | department_id | owner_id | document_status | owner_flag |
+  |---|---|---|---|---|
+  | DOC000005 | DEP009 | EMP00019 | ACTIVE | INACTIVE_OWNER |
+  | DOC000006 | DEP007 | NULL | ACTIVE | MISSING_OWNER |
+
+- Quarantine: exactly one row.
+
+  | Field | Value |
+  |---|---|
+  | `business_key` | REC000007 |
+  | document (from the payload) | DOC000007 |
+  | `source_system` | RMS |
+  | `source_file` | `records.jsonl` |
+  | `source_row_position` | 264 |
+  | `reason_codes` | `[INVALID_DATE]` |
+  | invalid value | `retention_end_date = 2027-02-30` |
+  | `original_payload` | the original JSON line, preserved |
+
+  REC000007 is absent from `workspace.silver_small.records`.
+- Deduplication: ACT0000001 occurs once in Silver; 5,000 activities with 5,000 distinct
+  IDs.
+- Version history of DOC000002: versions 1, 3 and 4; version 2 is missing. Version 3
+  carries `VERSION_GAP`. Version 4 has `is_latest_version = true`; versions 1 and 3
+  have `false`.
+- Nested details: `previous_status`, `new_status` and `comments` are flattened columns;
+  sample workflow transitions were checked with SQL.
+- Isolation: `workspace.silver.documents` still held the 4 demo documents after the full
+  run.
+
+#### Full small faulty batch, identical replay
+
+| dataset | unchanged | inserted | updated |
+|---|---:|---:|---:|
+| departments | 10 | 0 | 0 |
+| employees | 100 | 0 | 0 |
+| documents | 1,000 | 0 | 0 |
+| document_versions | 2,499 | 0 | 0 |
+| records | 999 | 0 | 0 |
+| document_activities | 5,000 | 0 | 0 |
+| **Total** | **9,608** | **0** | **0** |
+
+The replay classified the batch exactly as the first run did: received 9,610, accepted
+9,608, duplicate 1, superseded 0, rejected 1, warning rows 3. No quarantine row was
+added.
+
+Both replays confirm idempotent Silver processing of an identical batch.
+
+### 6.18 Limitations and unverified scenarios
+
+| Scenario | Status |
+|---|---|
+| Rules, decisions, accounting, replay and fault expectations | Local automated tests (85 tests, reference engine) and owner-verified on Databricks for the two live batches |
+| Spark compilation of the rules (`silver_spark.py`) | Owner-verified: the engine self-check passed in all four runs. Only the probe batch and the two live batches have exercised it |
+| Demo and full runs and identical replays on Databricks | Owner-verified (6.17) |
+| Partial failure and rerun recovery | Designed (6.10). Not tested on Databricks, and no local test interrupts a write; only complete replays are tested locally |
+| Rules that the live batches do not trigger (ties, superseded rows, most reason codes) | Local tests and the probe self-check only; no live batch contains them |
+| Concurrent runs on one namespace | Not supported; no lock |
+| Several batches of one scenario | Supported by the current-row rules and covered by local tests; not run on Databricks. Late-event windows and watermarks are T11 |
+| Hard deletes, quarantined counterparts, reconciliation | T11 and T9 |
+| Cascading secondary-key conflicts across batches | Detected before the write (the run stops with a uniqueness error) rather than resolved |
+| Quarantine history | Insert-only: a row quarantined in one run stays even if a later batch makes its key valid |
+| Status aliases | Only case and whitespace are normalized, and HR name aliases are a project assumption: section 18 lists no spellings |
+| Probe coverage | Synthetic ASCII values only; non-ASCII text and very large numbers are not in the probe |
+| Quality gates (T8), reconciliation (T9), Gold (T10) | Not built |
+| Scale profile and performance | Not run or measured. Serverless compute does not cache DataFrames, so the plan re-reads Bronze and Silver for each count; adequate for 9,610 rows |
+
+### 6.19 Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `ModuleNotFoundError: silver_support` or `bronze_support` | Import all modules as files into the notebook's folder (6.12) |
+| `spark.time_zone FAIL` | The session zone could not be set to UTC. Rerun from the first cell |
+| `parameters FAIL ... schema_mapping.silver` | Add the `silver` role; it must differ from `bronze` and `audit` |
+| `schema.silver FAIL ... not found` | Create the schema (6.11) |
+| `bronze.table FAIL ... run 01_bronze` | The Bronze table of a required dataset does not exist |
+| `bronze.deliveries FAIL` or `never completed` | Run or rerun `01_bronze` for this batch first |
+| `bronze.batch_identity FAIL ... profile` | The `profile` widget does not match the batch |
+| `bronze.rows FAIL` | Bronze rows of the batch differ from the delivery record; investigate Bronze (section 5.15) before continuing |
+| `silver.table FAIL` | A table with that name exists with other columns or is not Delta. Do not alter it; use another schema |
+| `silver.namespace FAIL ... already holds` | The Silver schema belongs to another scenario. Use that scenario's `schema_mapping` (6.13) |
+| `silver.run_id FAIL` | Leave `run_id` empty |
+| `Engine self-check FAILED` | Spark and the reference disagree on the probe. Nothing was written; record the message and report it as a defect |
+| `Silver accounting FAILED` | Counts do not balance or a key would not be unique. Nothing was written; record the message |
+| The run stopped during the write | Rerun with the same widgets (6.10). Check `silver_runs` for the `FAILED` event. This path is designed but has not been exercised live; compare the stored counts with 6.15 afterwards |
+| A replay reports `updated > 0` | A value differs from the stored row: the Bronze batch changed (T6 should have refused it), the files imported into the workspace are older or newer than the ones that wrote the rows, or a dependency such as an employee's status changed. Compare the rows with the 6.16 queries before rerunning |
