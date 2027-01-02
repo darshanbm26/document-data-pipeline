@@ -9,6 +9,45 @@ No versions have been released yet.
 
 ### Added
 
+- Databricks batch preflight and Bronze load (T6). Implemented, tested locally, and
+  verified on Databricks by the repository owner (see Changed):
+  - **`notebooks/00_preflight.py`:** a Databricks notebook source. It checks the Spark
+    session, parameters, catalog, schemas, volume, batch folder and manifest, then for
+    each file its safe name, size, SHA-256 of the original bytes and parsed count, then
+    table compatibility and the replay decision. It reports PASS, FAIL or SKIPPED,
+    writes nothing, and raises on any FAIL.
+  - **`notebooks/01_bronze.py`:** repeats every preflight check, then loads the verified
+    files into one Delta table per dataset. Demo loads 3; full loads 6.
+  - **`notebooks/bronze_support.py`:** pure Python, no Spark. It holds:
+    - the consumer-side batch contract
+    - parameter and volume-path validation
+    - streaming readers with deterministic source row positions (CSV record ordinal,
+      JSONL line number, Parquet row ordinal)
+    - replay and recovery decisions and the load sequence
+  - **`notebooks/bronze_spark.py`:** the Spark/Delta adapter. Tables are created with
+    the default writer mode, then append only. It adds an anti-join on
+    `(_batch_id, _source_file, _source_row_position)` during recovery, and checks that
+    existing tables are Delta with the exact expected columns.
+  - **Bronze metadata columns:** `_batch_id`, `_source_system`, `_source_file`,
+    `_source_row_position` and `_ingestion_timestamp`. JSON Lines tables also keep the
+    original line in `_raw_payload`.
+  - **`<audit>.bronze_deliveries`:** append-only `STARTED` and `COMPLETED` delivery
+    events.
+    - Identical replays are skipped.
+    - Changed content under an existing batch ID is rejected before any write.
+    - Interrupted loads recover without duplicates.
+  - **`tests/unit/test_bronze_support.py`:** 82 local tests, with no Spark or Databricks
+    needed. They cover:
+    - contract parity with `ingestion/`
+    - parameters and paths
+    - every preflight failure type
+    - positions and raw preservation
+    - first run, replay, changed content, partial failure and recovery, against an
+      in-memory store
+  - **`docs/runbook.md` section 5:** required resources, namespace SQL, the volume access
+    check, upload layout, notebook import, widget values, expected results, verification
+    SQL, design notes and troubleshooting.
+
 - Deterministic source-profile verification for extraction, replacing the 95%
   cross-source alignment threshold (T5):
   - **Database binding:** each profile is bound to one MySQL database. demo uses
@@ -228,6 +267,45 @@ No versions have been released yet.
   datasets, Spark artifacts, logs and operating system files.
 
 ### Changed
+
+- `README.md`: T5 marked completed and merged (PR #10). T6 marked current. Added a
+  Databricks Bronze Layer section, and updated the notebooks in the repository structure
+  and the test counts.
+- `docs/runbook.md`: the scope now lists T6. Section 4.11 is no longer marked as a
+  future step and points to the upload procedure in 5.5.
+- Recorded the owner's Databricks verification of T6 (Free Edition, serverless notebook
+  compute, Serverless Starter SQL Warehouse 2X-Small, catalog `workspace`). The owner
+  executed it; this entry only documents it:
+  - **Setup:** schemas `workspace.bronze`, `workspace.audit` and `workspace.landing` and
+    the managed volume `workspace.landing.batches_volume` were created. Access was
+    checked with `access-check.txt`, `LIST` and `read_files`. Both batches were uploaded
+    by hand with `manifest.json` last, and the four notebook sources were imported
+    manually into one workspace folder.
+  - **`demo-live-001`:** preflight passed. The first run inserted 2 / 3 / 4 rows
+    (`PASS`, `FIRST_LOAD`), and an identical replay inserted 0 (`REPLAY_SKIPPED`).
+  - **`small-faulty-live-001`:** all six datasets passed preflight. The first run
+    inserted 10 / 100 / 1,000 / 2,499 / 1,000 / 5,001 = 9,610 rows, and an identical
+    replay inserted 0.
+  - **SQL checks:** six Bronze tables and `audit.bronze_deliveries`, 9,619 Bronze rows
+    in total, demo rows intact, and 18 delivery events (9 `STARTED`, 9 `COMPLETED`) with
+    completed counts equal to the manifests. `DESCRIBE DETAIL` showed Delta format for
+    `bronze.documents`.
+  - **Faults preserved unchanged** for later layers: the duplicate `ACT0000001`, the date
+    `2027-02-30` on `DOC000007`, no registration for `DOC000010`, the orphan
+    `REC001001`/`DOC001001`, the archive conflict on `DOC000014`, the version gap on
+    `DOC000002`, and the nested details in `_raw_payload`.
+- `README.md`: status, technology stack, medallion layer status, Bronze results,
+  first-demo progress and roadmap updated with the owner-verified results. Silver, Gold
+  and T7–T14 stay planned.
+- `docs/runbook.md` section 5:
+  - **Evidence labels:** each result is marked owner-verified, local test or suggested.
+  - **Setup as actually run:** environment, volume access check with `LIST` and
+    `read_files`, manual notebook import (Git folder now an unverified alternative),
+    exact widget values.
+  - **5.11 verification SQL:** table existence, batch counts with totals, audit
+    history, and each preserved fault, including a batch-scoped anti-join for orphans.
+  - **New sections:** 5.13 owner-verified results, and 5.14 limitations and unverified
+    scenarios. Troubleshooting moves to 5.15.
 
 - Recorded the owner's live T5 results in `README.md` and `docs/runbook.md` (sections 2.7,
   4.1, 4.9 and 4.10):
