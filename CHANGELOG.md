@@ -9,6 +9,95 @@ No versions have been released yet.
 
 ### Added
 
+- Gold dimensional model and business reports (T10). Implemented, tested locally without
+  Spark, and verified on Databricks by the owner (see Changed). The GitHub Actions run
+  and the merge are pending:
+  - **`notebooks/05_gold.py`:** a Databricks notebook source with the T7–T9 widgets.
+    `schema_mapping` also maps `gold` (`workspace.gold` for the demo, `workspace.gold_small`
+    for the small scenario). It runs, in order:
+    - preflight;
+    - an engine self-check on a synthetic probe state;
+    - the upstream checks;
+    - the build and its validations;
+    - the replay-safe writes and the run log.
+
+    It raises `GoldBlocked` after recording a blocked attempt.
+  - **`notebooks/gold_support.py`:** pure Python, no Spark. It holds:
+    - the table catalogue with grains and write strategies;
+    - the preconditions and validations;
+    - the selection of the latest reconciliation attempt;
+    - workflow classification and expiry buckets;
+    - the reference engine, preflight and the probe state.
+  - **`notebooks/gold_spark.py`:** the same model with native PySpark. Every child table
+    is aggregated per document, and every lookup is deduplicated before joining. It also
+    holds the read-only evidence store and the `MERGE` writes:
+    - by business key for the dimensions and the activity and workflow facts (changed
+      rows only, nothing deleted);
+    - by reporting date and group for the snapshot and summaries, with
+      `WHEN NOT MATCHED BY SOURCE` limited to this reporting date, so vanished groups
+      leave no stale aggregate and other dates are preserved;
+    - insert only for `dim_date`;
+    - insert only for `audit.gold_runs`.
+
+    After each write, a stored-row and grain check runs.
+  - **Tables:**
+    - `dim_department`, `dim_employee`, `dim_document`, `dim_date`;
+    - `fact_document_activity` (per `activity_id`), `fact_document_workflow` (per
+      document and workflow ID), `fact_document_snapshot` (per reporting date and
+      document);
+    - `document_summary`, `ownership_summary`, `expiry_summary`,
+      `reconciliation_summary`, `workflow_summary`, `data_quality_summary`.
+
+    The demo builds 10 tables; no data is fabricated for versions, records or
+    activities.
+  - **Preconditions (blocking):**
+    - `SILVER_RUN_EVIDENCE`;
+    - `QUALITY_GATE_EVIDENCE`;
+    - `RECONCILIATION_EVIDENCE`: the namespace's latest attempt must be `COMPLETED`, use
+      the same Silver run and quality attempt, and have its findings stored. There is
+      no fallback to an older attempt, and stale evidence blocks;
+    - `SILVER_STATE`.
+
+    Warnings do not block.
+  - **Validations before writing:**
+    - blocking: `KEYS_UNIQUE`, `SNAPSHOT_TOTALS`, `WORKFLOW_TOTALS`,
+      `RECONCILIATION_TOTALS`, `ROW_ACCOUNTING`;
+    - warning: `REFERENCES`.
+  - **Methodology:**
+    - ownership exceptions count ACTIVE documents only;
+    - expiry buckets use calendar days from `reporting_date`, never `current_date()`;
+    - workflow attempts are ordered by timestamp then activity ID, with `PENDING`,
+      `APPROVED`, `REJECTED`, `INVALID` and `AMBIGUOUS` attempts;
+    - durations exist only for one submission followed by one decision, exact to the
+      microsecond, and are never negative;
+    - the mean approval time covers approvals only and is NULL when there are none;
+    - reconciliation counts come from the selected attempt only (RMS-only orphans kept;
+      quarantined distinct from missing);
+    - row accounting comes from the selected Silver run only.
+  - **`tests/unit/test_gold_support.py`:** 67 local tests, covering:
+    - the demo and faulty full fixtures through the real T3 → T9 chain, compared with
+      independent counts;
+    - every expiry boundary and workflow case, microsecond durations and resubmissions;
+    - join inflation and duplicate keys;
+    - every upstream block (stale, newer failed or unfinished attempts, historical
+      attempts not summed, incomplete findings, foreign rows);
+    - warnings that do not block;
+    - replay, reporting dates, namespace isolation and preflight.
+  - **`tests/unit/test_gold_spark_write.py`:** 14 tests of the real `gold_spark` writes
+    against the pyspark stand-in, extended with a fake Gold `MERGE` and Delta metrics:
+    - column types, including `double`;
+    - table creation and existing tables;
+    - first run and identical replay (0 changes);
+    - a dated write replacing only its own reporting date;
+    - upsert tables never deleting rows, insert-only `dim_date`;
+    - repeated keys, empty tables, the run log, demo tables;
+    - exact value types.
+  - **`sql/gold_reports.sql`:** read-only reports and validation queries.
+  - **`docs/runbook.md` section 9:** the model, grains, lineage, report definitions,
+    upstream gates, validations, replay strategy, schema setup SQL, import, widget
+    values, run order, expected results, verification SQL, limitations and
+    troubleshooting.
+
 - Cross-system reconciliation (T9). Implemented, tested locally without Spark, and
   verified on Databricks by the owner (see Changed):
   - **`notebooks/04_reconcile.py`:** a Databricks notebook source with the same widgets
@@ -386,6 +475,72 @@ No versions have been released yet.
   datasets, Spark artifacts, logs and operating system files.
 
 ### Changed
+
+- Recorded the owner's Databricks verification of T10. The environment was Databricks
+  Free Edition with serverless notebook compute, a Serverless SQL Warehouse and Unity
+  Catalog; notebook `05_gold`; reporting date 2026-12-30. The owner executed it; this
+  entry only documents it:
+  - **Demo (`demo-live-001` → `workspace.gold`):** Gold runs
+    `0b2360ed845247e4a426048776671d5c` and replay `95f50b0401184ccca43e0285e436ef1f`,
+    both `COMPLETED`.
+    - 10 tables: departments 2, employees 3, documents 4, `dim_date` 4017 (2017-01-01
+      to 2027-12-31), snapshot 4, document summary 3, ownership summary 4, expiry
+      summary 7, reconciliation summary 7, data quality summary 3.
+    - Four documents, three ACTIVE and one ARCHIVED.
+    - Two active ownership exceptions: DEP001 `INACTIVE_OWNER` and DEP002
+      `MISSING_OWNER`. DOC004 is excluded.
+    - Two documents LATER and two NO_DATE.
+    - Unavailable reconciliation rules `SKIPPED` with NULL measures.
+    - Three datasets balanced.
+    - Delta format confirmed for `fact_document_snapshot`.
+    - The replay reported 0 inserted, updated and deleted rows for all ten tables.
+  - **Full (`small-faulty-live-001` → `workspace.gold_small`):** Gold runs
+    `5da8b26ca8514d0b81a105ab33468d6b` and replay `32822f9df36347e29e40c14ddaf62b4c`,
+    both `COMPLETED`.
+    - Upstream: Silver run `0fc074fed978471e8ab0cf954fbae4a2`, quality attempt
+      `994cd87615b14cefbc19cf3958ce505c`, reconciliation attempt
+      `44b8f42a4e4f4b5f83141da8efd032a0`. All applicable evidence and validation
+      checks passed.
+    - 13 tables: 10 / 100 / 1000 dimensions, `dim_date` 9131, activity facts 5000,
+      workflow attempts 1091, snapshot 1000, summaries 50 / 12 / 7 / 7 / 10 / 6. The
+      total is 17,424 rows, a sum across tables of different grains.
+    - 641 ACTIVE documents.
+    - 848 approved, 135 rejected and 108 pending attempts; 0 invalid, 0 ambiguous.
+    - Ownership exceptions: DOC000005 (DEP009, `INACTIVE_OWNER`) and DOC000006 (DEP007,
+      `MISSING_OWNER`).
+    - Expiry: EXPIRED 161, 0-7 0, 8-30 1, 31-60 12, 61-90 10, LATER 481, NO_DATE 335.
+      DOC000179 expires in exactly 30 days.
+    - Reconciliation from the applicable attempt only: `ARCHIVE_CONFLICT`,
+      `MISSING_DMS`, `MISSING_RMS` and `QUARANTINED_RMS` 1 each, the other three rules
+      0. Four findings, with no inflation from replay history.
+    - Accounting: 9610 received, 9608 accepted, 1 duplicate, 0 superseded, 1 rejected.
+      Six datasets balanced.
+    - The replay reported 0 inserted, updated and deleted rows for all thirteen tables,
+      and stored counts were unchanged.
+  - **SQL checks (`sql/gold_reports.sql`, full):**
+    - no grain, snapshot, workflow, duration, date-dimension, reconciliation or
+      accounting discrepancy;
+    - every summary-total difference 0;
+    - activities: Silver 5000, Gold 5000, 5000 distinct IDs.
+
+    The SQL was collected before the final full replay. That replay is verified by its
+    notebook execution summary.
+  - **Documentation:**
+    - `README.md`: status, technology stack, medallion, Gold analytics (definitions and
+      observed results), first demonstration, roadmap (T10 verified; GitHub Actions run
+      and merge pending) and closing paragraph.
+    - `docs/runbook.md`: scope, section 9 status and labels, observed results (9.15)
+      and limitations (9.16), plus stale Gold references in sections 7.8, 8.8 and 8.16.
+  - **Not verified live:**
+    - exact mean approval durations (local expectations only);
+    - a blocked or failed Gold attempt, and a second reporting date;
+    - incremental processing, controlled publication and failure recovery;
+    - scale, performance and production readiness.
+
+- T9 merged through PR #14. `README.md`: status, technology stack, medallion,
+  repository structure, testing, first demonstration and roadmap updated for T10 (Gold
+  implemented and tested locally, Databricks run pending) and T9 (merged).
+  `docs/runbook.md`: the scope lists T10, and section 8 records the merge.
 
 - Recorded the owner's Databricks verification of T9 (Free Edition, serverless notebook
   compute, Serverless SQL Warehouse, catalog `workspace`, reporting date 2026-12-30). The

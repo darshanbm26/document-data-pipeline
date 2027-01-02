@@ -14,8 +14,10 @@ their real results recorded here.
 - the Databricks Silver notebook (T7, section 6, merged through PR #12)
 - the Databricks quality notebook (T8, section 7; verified on Databricks, merged through
   PR #13)
-- the Databricks reconciliation notebook (T9, section 8; verified on Databricks, GitHub
-  Actions run and merge pending)
+- the Databricks reconciliation notebook (T9, section 8; verified on Databricks, merged
+  through PR #14)
+- the Databricks Gold notebook (T10, section 9; verified on Databricks, GitHub Actions
+  run and merge pending)
 
 The T6 Bronze load has been run on Databricks by the repository owner for the demo batch
 and the full six-dataset small batch, including an identical replay of each (section
@@ -23,8 +25,9 @@ and the full six-dataset small batch, including an identical replay of each (sec
 same two batches, again with an identical replay of each (section 6.17). The T8 quality
 notebook has been run on Databricks by the repository owner for both batches, with a
 replay of each (section 7.15). The T9 reconciliation notebook has been run on Databricks
-by the repository owner for both batches, with a replay of each (section 8.15). Gold (T10) and the rest
-of the pipeline have not been built; later layers will add their own sections.
+by the repository owner for both batches, with a replay of each (section 8.15). The
+T10 Gold notebook has been run on Databricks by the repository owner for both batches,
+with a replay of each (section 9.15). Later tasks will add their own sections.
 
 ## 1. DMS MySQL schema (T2)
 
@@ -3084,9 +3087,9 @@ The only thresholds are the two of section 19; no other limit is applied.
 The notebook raises `QualityGateFailed` after recording the results when the gate fails,
 so a job stops and a person running the next notebook sees the failure. `04_reconcile`
 (T9, section 8.3) checks the latest quality attempt of its namespace and refuses to
-compare unless its `QUALITY_GATE` is `PASS` for the current Silver run (implemented and
-tested locally, not yet run on Databricks). `05_gold` and `06_publish` do not exist yet
-(T10 to T12). Warnings never raise.
+compare unless its `QUALITY_GATE` is `PASS` for the current Silver run (owner-verified,
+8.15). `05_gold` (T10, 9.5) applies the same rule; `06_publish` does not exist yet
+(T12). Warnings never raise.
 
 ### 7.9 Required resources and permissions
 
@@ -3440,7 +3443,7 @@ The owner ran `04_reconcile` for `demo-live-001` and `small-faulty-live-001`, a 
 attempt and a replay of each, on Databricks Free Edition serverless notebook compute,
 with SQL checks in a Serverless SQL Warehouse. Preflight and the Spark engine self-check
 passed, all four attempts `COMPLETED`, and every outcome matched the locally derived
-expected results (8.13) exactly (8.15). The GitHub Actions run and the merge are pending.
+expected results (8.13) exactly (8.15). It was merged through PR #14.
 
 Not observed on Databricks: a blocked attempt, incremental reconciliation, concurrent
 runs, the scale profile, Gold and end-to-end publication (8.16).
@@ -3674,7 +3677,7 @@ reused `run_id` is refused by preflight.
 ### 8.8 Dependent processing
 
 `04_reconcile` raises on a blocked attempt, so a job stops and a person running the next
-notebook sees the failure. `05_gold` and `06_publish` do not exist yet (T10–T12); they
+notebook sees the failure. `05_gold` (T10, section 9) and the future `06_publish` (T12)
 must use the latest `COMPLETED` reconciliation attempt of their namespace and refuse to
 run without one. Findings never raise.
 
@@ -4049,7 +4052,7 @@ the business findings and the Silver state stayed identical (8.7).
 | Lifecycle pairs without a section 20 outcome; unknown `archive_status` values | Not judged (8.5) |
 | Incremental reconciliation, deletions and namespaces that accumulate several full batches | Not supported yet (T11): a row not re-delivered keeps its old `batch_id`, so alignment blocks |
 | Concurrent runs of `02_silver`, `03_quality` and `04_reconcile` on one namespace | Not supported; no lock |
-| Gold and publication honouring the latest `COMPLETED` attempt | Not built (T10–T12) |
+| Gold and publication honouring the latest `COMPLETED` attempt | Gold does (T10, 9.5; owner-verified); publication not built (T12) |
 | Severity levels | Every finding is `WARNING`; no priority between rules is defined by the architecture |
 | Scale profile and performance | Not run or measured. Findings are collected to the driver, adequate for the small batch |
 
@@ -4076,3 +4079,628 @@ the business findings and the Silver state stayed identical (8.7).
 | More findings than expected after a replay | Not an error: each attempt stores its own findings. Filter on the latest `COMPLETED` `run_id` (8.14), never count across attempts |
 | A `MISSING_RMS` the source team says was sent | Check `quarantine_records` for the batch: a rejected registration is reported as `QUARANTINED_RMS` only when its payload carries the `document_id`; a row without one cannot be matched |
 | The notebook stopped before the write | Nothing was recorded; rerun. Reads have no side effects |
+
+## 9. Databricks Gold analytics (T10)
+
+**Status: implemented, tested locally, and run on Databricks by the repository owner.**
+The owner ran `05_gold` for `demo-live-001` and `small-faulty-live-001`, with a first
+attempt and a replay of each. The runs used Databricks Free Edition serverless notebook
+compute and Unity Catalog, with SQL checks in a Serverless SQL Warehouse.
+
+- All four attempts `COMPLETED`.
+- Every recorded table count and business result matched the locally derived expected
+  results (9.13); see 9.15.
+- Both replays reported 0 inserted, 0 updated and 0 deleted rows for every table.
+
+The GitHub Actions run and the merge are pending.
+
+Not observed on Databricks:
+
+- a blocked or failed Gold attempt;
+- a second reporting date;
+- incremental processing, controlled publication and failure recovery;
+- the scale profile and performance (9.16).
+
+| Label | Meaning |
+|---|---|
+| **Local automated tests** | `pytest` on WSL: `tests/unit/test_gold_support.py` (reference engine, gates, fixtures through the real chain) and `tests/unit/test_gold_spark_write.py` (write path with the pyspark stand-in and a fake Gold `MERGE`); no Spark or Delta |
+| **Expected** | Derived locally from the reference engines and the live batches' fixtures, before the live runs (9.13) |
+| **Owner-verified** | Run by the repository owner on Databricks; recorded in 9.15 |
+| **Not recorded** | A value the live evidence does not include; only its expected value is known |
+
+### 9.1 Purpose and boundaries
+
+`05_gold` turns the Silver state of one batch into a dimensional model and the six
+architecture section 6 reports for one **reporting date**. It reads only:
+
+- Silver (`departments`, `employees`, `documents`, `document_versions`,
+  `document_activities`), with no modification;
+- the T9 findings of exactly one reconciliation attempt (`reconciliation_results`);
+- the run logs `audit.silver_runs`, `audit.data_quality_results`,
+  `audit.reconciliation_runs` and `audit.bronze_deliveries`.
+
+It writes only its own Gold tables and `audit.gold_runs`. It never changes a source system,
+Bronze, Silver, quarantine or the T8 and T9 audit tables. Reports are for human review.
+Publication, cross-table atomicity and the end-to-end orchestration are T12 and are not
+implemented here.
+
+### 9.2 Files and the two engines
+
+| File | Role |
+|---|---|
+| `notebooks/05_gold.py` | Databricks notebook: widgets, preflight, engine self-check, upstream checks, build, validation, writes, run log |
+| `notebooks/gold_support.py` | Pure Python: table catalogue and grains, rules, upstream selection, workflow classification, expiry buckets, a reference engine, preflight, the probe state |
+| `notebooks/gold_spark.py` | The same model with native PySpark (joins to deduplicated lookups, aggregations), the read-only evidence store and the `MERGE` writes |
+| `sql/gold_reports.sql` | Read-only reports (part A) and validation queries (part B) |
+
+As in T7–T9, the notebook first compares the Spark engine with the reference on a small
+synthetic probe state. The probe covers every expiry boundary, every owner flag, every
+workflow status, a version gap, orphans and a duplicate activity. If the two engines
+disagree, nothing is written.
+
+### 9.3 The model: tables and grains
+
+All tables are in the mapped Gold schema (`workspace.gold` for the demo,
+`workspace.gold_small` for the small scenario). Every table carries `gold_run_id` (the
+run that last changed the row). Every table except `dim_date` also carries `batch_id`.
+
+| Table | Kind | Grain (key) | Write |
+|---|---|---|---|
+| `dim_department` | Dimension | `department_id` | Upsert |
+| `dim_employee` | Dimension | `employee_id` | Upsert |
+| `dim_document` | Dimension | `document_id` | Upsert |
+| `dim_date` | Dimension | `calendar_date` | Insert only |
+| `fact_document_activity` | Fact | `activity_id` | Upsert |
+| `fact_document_workflow` | Fact | `document_id, workflow_id` | Upsert |
+| `fact_document_snapshot` | Fact | `reporting_date, document_id` | Dated |
+| `document_summary` | Summary | `reporting_date, department_id, document_status` | Dated |
+| `ownership_summary` | Summary | `reporting_date, department_id, owner_flag` | Dated |
+| `expiry_summary` | Summary | `reporting_date, expiry_bucket` | Dated |
+| `reconciliation_summary` | Summary | `reporting_date, rule_code` | Dated |
+| `workflow_summary` | Summary | `reporting_date, department_id` | Dated |
+| `data_quality_summary` | Summary | `reporting_date, dataset` | Dated |
+
+The demo (three datasets) builds 10 tables. It has no `fact_document_activity`,
+`fact_document_workflow` or `workflow_summary`, because it has no activities. No data is
+fabricated for the datasets the demo does not have.
+
+**Dimensions** hold the latest Silver values (no SCD2 history). Lookups are joined:
+
+- `department_head_name` from employees;
+- `is_active` from `employment_status`;
+- `owner_flag` from Silver.
+
+A missing reference stays NULL and is counted by the `REFERENCES` warning. It is never
+dropped. `dim_date` covers whole calendar years, from the earliest to the latest date in
+the model, and always includes the reporting date, so every fact date joins. Its columns:
+
+- `year`, `quarter`, `month`, `month_name`;
+- `day_of_month`, ISO `day_of_week` and `day_name`;
+- `iso_week`, `is_weekend`, `year_month`.
+
+**Relationships and lineage:**
+
+```text
+Silver departments -> dim_department <- dim_employee (department_id)
+Silver employees   -> dim_employee   <- dim_document (owner_id)
+Silver documents   -> dim_document   -> fact_document_snapshot (one row per document and date)
+Silver document_versions   -> version_count, max_version_number (aggregated per document first)
+Silver document_activities -> fact_document_activity -> fact_document_workflow
+T9 reconciliation_results (one attempt) -> reconciliation_issue_count, reconciliation_summary
+audit.silver_runs (selected run) + data_quality_results (selected attempt) -> data_quality_summary
+```
+
+Every child table (versions, activities, workflows, findings) is aggregated to one row per
+document before it is joined, so a join can never multiply documents. `KEYS_UNIQUE`
+checks every grain before writing, and the stored-row check (9.7) checks it again after
+writing.
+
+### 9.4 Report definitions and methodology
+
+All reports are for the `reporting_date` widget. No query or calculation uses
+`current_date()`.
+
+- **`fact_document_snapshot`** has one row per document.
+  - `is_active` means `document_status = 'ACTIVE'`.
+  - `is_active_ownership_exception` means active, with `owner_flag` `INACTIVE_OWNER` or
+    `MISSING_OWNER`.
+  - `days_to_expiry = expiry_date - reporting_date`, in calendar days.
+  - Child measures: `version_count`, `max_version_number`, `activity_count`,
+    `workflow_count`, `pending_workflow_count` and `reconciliation_issue_count`.
+- **`document_summary`:** documents per department and status.
+- **`ownership_summary`:** documents per department and `owner_flag`.
+  - `document_count` counts every document.
+  - `active_document_count` counts only active documents, so archived, expired, draft and
+    pending documents are never active exceptions.
+- **`expiry_summary`:** every bucket is listed, even when it is empty.
+
+  | Bucket | `days_to_expiry` |
+  |---|---|
+  | `EXPIRED` | < 0 |
+  | `0-7` | 0 to 7 |
+  | `8-30` | 8 to 30 |
+  | `31-60` | 31 to 60 |
+  | `61-90` | 61 to 90 |
+  | `LATER` | > 90 |
+  | `NO_DATE` | no expiry date |
+
+  Every boundary (−1, 0, 7, 8, 30, 31, 60, 61, 90, 91) is tested.
+- **`reconciliation_summary`:** one row per T9 finding rule, from the single
+  reconciliation attempt Gold authorized (9.5).
+  - `finding_count`: rows of that attempt.
+  - `affected_documents`: distinct documents.
+  - RMS-only orphans (`MISSING_DMS`) are kept even though they have no snapshot row.
+  - `QUARANTINED_RMS` stays distinct from `MISSING_RMS`.
+  - In the demo every rule is `SKIPPED` with NULL counts. NULL means "not evaluated", not
+    zero.
+- **`fact_document_workflow`:** one row per document and workflow ID (one approval
+  attempt).
+  - Events are ordered by `(activity_timestamp, activity_id)`, so equal timestamps order
+    deterministically.
+  - A resubmission has its own workflow ID and is its own attempt.
+
+  | Status | Rule | `elapsed_seconds` |
+  |---|---|---|
+  | `PENDING` | Submitted, no decision (repeated submissions allowed) | NULL |
+  | `APPROVED` / `REJECTED` | One submission, then one decision | Decision − submission, exact to the microsecond |
+  | `INVALID` | More than one decision, or a decision without an earlier submission (the events T9 reports as `INVALID_SEQUENCE`) | NULL |
+  | `AMBIGUOUS` | One decision after several submissions in one workflow: which submission it answers cannot be told | NULL |
+
+  No duration is ever negative or invented for an incomplete, invalid or ambiguous
+  attempt.
+- **`workflow_summary`:** attempts per status, per department.
+  - `mean_approval_seconds` is the mean over `APPROVED` attempts only (total exact
+    microseconds / count / 10^6).
+  - It is NULL, not 0, when a department has no approval.
+  - Workflows of a document unknown to Silver keep a NULL department row instead of being
+    dropped.
+- **`data_quality_summary`:** one row per dataset, from the accounting events of the
+  selected Silver run only. History is never summed.
+  - Counts: `received`, `accepted`, `duplicate`, `superseded`, `rejected`.
+  - `is_balanced`: received = accepted + duplicate + superseded + rejected.
+  - `rejection_rate`: rejected / received.
+  - `warning_rows` stay in `accepted`: warnings never remove rows.
+  - `quality_warning_rules`: the WARN rules of the selected quality attempt.
+
+### 9.5 Upstream evidence and the preconditions
+
+All four preconditions are **blocking**. When one fails, the attempt is recorded as
+`BLOCKED`, nothing is written to Gold, and the notebook raises `GoldBlocked`.
+
+| Rule | Passes when |
+|---|---|
+| `SILVER_RUN_EVIDENCE` | The namespace's latest Silver run `COMPLETED` for this batch |
+| `QUALITY_GATE_EVIDENCE` | The namespace's latest quality attempt passed its gate for exactly that Silver run, batch, profile, variant, mode and reporting date. Warnings do not block |
+| `RECONCILIATION_EVIDENCE` | The namespace's latest reconciliation attempt (by its latest event, then `run_id`) has a `COMPLETED` event, used that Silver run and quality attempt, matches the batch, profile, variant, mode and reporting date, has one run-log row per finding rule, and its stored findings equal its run-log issue count |
+| `SILVER_STATE` | The Silver tables Gold reads exist with the T7 layout, and every current row belongs to this batch |
+
+An older successful attempt is **never** used in place of a newer one that is `BLOCKED`,
+`FAILED` or unfinished. An attempt based on an older Silver run or quality attempt is
+"stale evidence" and blocks. Only the findings of the selected attempt are read, so the
+8 historical findings in `workspace.silver_small.reconciliation_results` (two attempts)
+count as 4, and the 504 quality rows (four attempts) are never summed.
+
+### 9.6 Validations before writing
+
+| Rule | Severity | Checks |
+|---|---|---|
+| `KEYS_UNIQUE` | Blocking | Every built table is unique at its grain |
+| `SNAPSHOT_TOTALS` | Blocking | One snapshot row per document; document, ownership and expiry summaries add up to the snapshot (total and active) |
+| `WORKFLOW_TOTALS` | Blocking (full mode; `SKIPPED` in the demo) | Workflow summaries add up to the workflow fact (attempts and statuses); no negative duration |
+| `RECONCILIATION_TOTALS` | Blocking | Findings per rule equal the selected attempt's run log; no finding repeated |
+| `ROW_ACCOUNTING` | Blocking | Every dataset balances |
+| `REFERENCES` | Warning | Documents to departments and owners, employees to departments, department heads, activities to documents and actors, workflows to documents |
+
+### 9.7 Writes, replay and reporting dates
+
+Every write is a `MERGE` from a temporary view. Keys are compared NULL-safely (`<=>`), so
+a NULL department group matches itself.
+
+| Write | Tables | Behaviour |
+|---|---|---|
+| Upsert | Dimensions except `dim_date`, activity and workflow facts | New keys inserted. A stored row is updated only when a value changed; then `gold_run_id` names this run. Nothing is deleted |
+| Dated | Snapshot and the six summaries | As upsert, plus `WHEN NOT MATCHED BY SOURCE AND t.reporting_date = <this date> THEN DELETE`: a group that vanished for this reporting date is removed, so no stale aggregate is left. Other reporting dates are never touched |
+| Insert only | `dim_date` | A stored calendar row never changes; new years are added |
+| Run log | `audit.gold_runs` | Insert-only `MERGE` on `run_id, item, status` |
+
+Missing tables are created with the default writer mode (never overwrite) and the T8
+type map, which includes `double` (the T8 `KeyError: 'double'`, 7.15). After each
+`MERGE`, the notebook checks:
+
+- the rows stored in the write's scope (this reporting date, the calendar range, or the
+  whole table) equal the rows built;
+- no key is repeated.
+
+A mismatch fails the attempt. An upsert table that still holds a row Silver no longer has
+therefore fails loudly instead of reporting silently.
+
+**Identical replay:** a new `run_id`, every `MERGE` reports 0 inserted, 0 updated and 0
+deleted, and stored rows keep the `gold_run_id` of the run that wrote them. The run log
+grows by one attempt.
+
+**A new reporting date** adds its own snapshot and summary rows beside the earlier dates.
+Upstream evidence must match that date, so T8 and T9 must be run for it first (otherwise
+`QUALITY_GATE_EVIDENCE` blocks).
+
+**No cross-table atomicity:** each table is its own `MERGE`. If an attempt fails midway,
+some tables hold the new state and others the old. The run log then has `STARTED` (and
+`FAILED` when the error was caught) but no `COMPLETED`. Rerun: the `MERGE` is idempotent,
+so the rerun converges. Readers and the later T12 publication must use only attempts with
+a `COMPLETED` event.
+
+### 9.8 Run log: `audit.gold_runs`
+
+The columns are:
+
+- `run_id`;
+- the upstream runs: `silver_run_id`, `quality_run_id`, `reconciliation_run_id`;
+- the scenario: `batch_id`, `profile`, `variant`, `mode`, `silver_namespace`,
+  `gold_namespace`, `reporting_date`;
+- the outcome: `item`, `category`, `severity`, `status`, `rows`, `inserted`, `updated`,
+  `deleted`, `detail`, `event_utc`.
+
+The rows of one attempt:
+
+- `item = 'ALL'`, `STARTED`;
+- one row per written table with `WRITTEN`, the rows built and Delta's MERGE metrics;
+- one row per precondition, validation and table, with `PASS`, `WARN`, `FAIL`,
+  `SKIPPED` or `NOT_EVALUATED`;
+- `item = 'ALL'` with `COMPLETED`, `BLOCKED` or `FAILED`.
+
+Preflight refuses to run when:
+
+- the `run_id` is reused;
+- the Gold namespace is already bound to another Silver namespace or profile;
+- the batch was delivered under another profile.
+
+This keeps `gold` and `gold_small` separate.
+
+### 9.9 Schema setup (owner, once)
+
+`05_gold` never creates schemas. Preflight fails `schema.gold` if the mapped schema is
+missing. Create both, in a SQL editor or a `%sql` cell:
+
+```sql
+CREATE SCHEMA IF NOT EXISTS workspace.gold;
+CREATE SCHEMA IF NOT EXISTS workspace.gold_small;
+```
+
+`IF NOT EXISTS` makes this safe to repeat. Required permissions:
+
+- `USE CATALOG` on `workspace`;
+- `USE SCHEMA` and `SELECT` on `silver`, `silver_small` and `audit`;
+- `USE SCHEMA`, `CREATE TABLE` and `MODIFY` on `gold` and `gold_small`;
+- `CREATE TABLE` and `MODIFY` on `audit` (for `gold_runs`).
+
+### 9.10 Import the notebook and modules
+
+Add three files to the workspace folder that already holds the T6–T9 sources (manual
+workspace import):
+
+| File | Import as |
+|---|---|
+| `05_gold.py` | Databricks notebook |
+| `gold_support.py` | Python workspace **file** |
+| `gold_spark.py` | Python workspace **file** |
+
+The folder must also hold these modules, which the Gold modules import:
+
+- `bronze_support.py`, `silver_support.py`, `silver_spark.py`;
+- `quality_support.py`, `quality_spark.py`;
+- `reconcile_support.py`, `reconcile_spark.py`.
+
+Re-import after any repository change, then detach and reattach (or restart Python).
+Attach serverless compute.
+
+### 9.11 Widget values
+
+```text
+# demo-live-001 -> reads workspace.silver, writes workspace.gold
+catalog         workspace
+schema_mapping  {"bronze":"bronze","silver":"silver","audit":"audit","gold":"gold"}
+profile         demo
+batch_id        demo-live-001
+reporting_date  2026-12-30
+table_prefix    (empty)
+run_id          (empty: a new ID is generated per attempt)
+
+# small-faulty-live-001 -> reads workspace.silver_small, writes workspace.gold_small
+catalog         workspace
+schema_mapping  {"bronze":"bronze","silver":"silver_small","audit":"audit","gold":"gold_small"}
+profile         small
+batch_id        small-faulty-live-001
+reporting_date  2026-12-30
+table_prefix    (empty)
+run_id          (empty)
+```
+
+`schema_mapping.gold` is required and must differ from the bronze, silver and audit
+schemas.
+
+### 9.12 Run order
+
+1. Create the schemas (9.9) and import the files (9.10). No upstream rerun is needed if
+   the latest runs are still those of 8.15. If `02_silver`, `03_quality` or
+   `04_reconcile` was rerun since, run the later notebooks in order before `05_gold`.
+2. **Demo, first attempt:** open `05_gold`, run the first cells to create the widgets,
+   enter the demo values, then **Run all**. Check that:
+   - preflight has no FAIL;
+   - the engine self-check passes;
+   - the printed outcomes match 9.13;
+   - the attempt ends `COMPLETED`.
+3. **Demo, replay:** **Run all** again with the same values (`run_id` empty). Expect
+   0 inserted, updated and deleted for every table.
+4. **Full, first attempt and replay:** the same with the small values.
+5. Run `sql/gold_reports.sql` (parts A and B) for both namespaces and record the results
+   in 9.15.
+
+### 9.13 Expected results
+
+Derived locally from the fixtures through the real chain: generator (T3), extractor (T5),
+Bronze reader (T6), Silver reference (T7), quality gate (T8), reconciliation (T9) and the
+Gold reference, before the live runs. The owner-verified results in 9.15 match every
+figure recorded there. The mean approval durations below are local expectations only:
+the live evidence does not record them separately.
+
+Upstream runs Gold should select. These are execution evidence, not configuration: the
+notebook selects them from the audit tables.
+
+| Batch | Silver run | Quality attempt | Reconciliation attempt |
+|---|---|---|---|
+| `demo-live-001` | `22df31f33ddc437a84a7974bac5c6b3d` | `c06b11302ce04c47b6ae059038ba6a6e` | `a53589c262d94465b9d78d864e3226f0` |
+| `small-faulty-live-001` | `0fc074fed978471e8ab0cf954fbae4a2` | `994cd87615b14cefbc19cf3958ce505c` | `44b8f42a4e4f4b5f83141da8efd032a0` |
+
+**Demo (`workspace.gold`), each attempt: `COMPLETED`, 10 tables.**
+
+- Preconditions and validations PASS; `WORKFLOW_TOTALS` SKIPPED. The quality gate detail
+  reads "3 warning(s) do not block"; the reconciliation detail reads "0 finding(s)".
+
+| Table | Rows |
+|---|---|
+| `dim_department`, `dim_employee`, `dim_document` | 2, 3, 4 |
+| `dim_date` | 4017 (2017-01-01 to 2027-12-31) |
+| `fact_document_snapshot` | 4 (3 ACTIVE, 2 active ownership exceptions) |
+| `document_summary` | 3: DEP001 ACTIVE 2; DEP002 ACTIVE 1; DEP002 ARCHIVED 1 |
+| `ownership_summary` | 4: DEP001 INACTIVE_OWNER 1/1; DEP001 VALID 1/1; DEP002 MISSING_OWNER 1/1; DEP002 VALID 1/0 (document/active) |
+| `expiry_summary` | 7: LATER 2/2, NO_DATE 2/1, the other five 0/0 |
+| `reconciliation_summary` | 7 rules, all SKIPPED with NULL counts |
+| `data_quality_summary` | departments 2, employees 3, documents 4 received and accepted; documents warning_rows 2, quality_warning_rules 3; all balanced |
+
+The two active exceptions are DOC001 (DEP001, `INACTIVE_OWNER`) and DOC003 (DEP002,
+`MISSING_OWNER`). DOC004 is ARCHIVED and VALID, so it adds to DEP002's document count
+but not its active count.
+
+**Full (`workspace.gold_small`), each attempt: `COMPLETED`, 13 tables.**
+
+- Preconditions and validations PASS, `REFERENCES` included. `KEYS_UNIQUE` evaluates
+  17,424 rows. The quality gate detail reads "5 warning(s) do not block"; the
+  reconciliation detail reads "4 finding(s)".
+
+| Table | Rows |
+|---|---|
+| `dim_department`, `dim_employee`, `dim_document` | 10, 100, 1000 |
+| `dim_date` | 9131 (2007-01-01 to 2031-12-31) |
+| `fact_document_activity` | 5000 (the duplicate activity is not repeated) |
+| `fact_document_workflow` | 1091: APPROVED 848, REJECTED 135, PENDING 108; 0 INVALID, 0 AMBIGUOUS |
+| `fact_document_snapshot` | 1000: 641 ACTIVE, 2 active ownership exceptions; `version_count` sums to 2499 |
+| `document_summary` | 50 (10 departments × 5 statuses) |
+| `ownership_summary` | 12; exceptions DEP007 MISSING_OWNER 1/1 and DEP009 INACTIVE_OWNER 1/1 |
+| `expiry_summary` | 7 |
+| `workflow_summary` | 10 |
+| `reconciliation_summary` | 7 |
+| `data_quality_summary` | 6 |
+
+Expiry buckets (document count / active count):
+
+| Bucket | Documents | Active |
+|---|---|---|
+| EXPIRED | 161 | 0 |
+| 0-7 | 0 | 0 |
+| 8-30 | 1 | 1 |
+| 31-60 | 12 | 12 |
+| 61-90 | 10 | 10 |
+| LATER | 481 | 481 |
+| NO_DATE | 335 | 137 |
+
+Reconciliation summary (attempt `44b8f42a4e4f4b5f83141da8efd032a0` only):
+
+| Rule | Status | Evaluated | Findings | Documents |
+|---|---|---|---|---|
+| ARCHIVE_CONFLICT | WARN | 998 | 1 | 1 (DOC000014) |
+| MISSING_DMS | WARN | 999 | 1 | 1 (DOC001001, no snapshot row) |
+| MISSING_RMS | WARN | 848 | 1 | 1 (DOC000010) |
+| QUARANTINED_RMS | WARN | 848 | 1 | 1 (DOC000007) |
+| QUARANTINED_DMS | PASS | 999 | 0 | 0 |
+| VERSION_MISMATCH | PASS | 1000 | 0 | 0 |
+| INVALID_SEQUENCE | PASS | 983 | 0 | 0 |
+
+In the snapshot, DOC000007, DOC000010 and DOC000014 have `reconciliation_issue_count` 1.
+
+Workflow summary:
+
+| Department | Attempts | Pending | Approved | Rejected | Mean approval (s) |
+|---|---|---|---|---|---|
+| DEP001 | 93 | 13 | 72 | 8 | 12384522.337759666 |
+| DEP002 | 88 | 7 | 68 | 13 | 14054010.912450045 |
+| DEP003 | 119 | 11 | 93 | 15 | 12378793.859371688 |
+| DEP004 | 116 | 15 | 81 | 20 | 12568550.620812815 |
+| DEP005 | 90 | 10 | 74 | 6 | 14353283.188010244 |
+| DEP006 | 124 | 13 | 99 | 12 | 12087847.13675514 |
+| DEP007 | 112 | 8 | 92 | 12 | 13825550.27835888 |
+| DEP008 | 112 | 8 | 83 | 21 | 15615222.946379734 |
+| DEP009 | 111 | 7 | 89 | 15 | 11287713.61752264 |
+| DEP010 | 126 | 16 | 97 | 13 | 12891105.615966382 |
+
+Over all departments: 848 approvals, mean 13087896.80 seconds (about 151.5 days). Spark
+may differ from these values in the last floating-point digits; the counts must match
+exactly.
+
+Data quality summary (all balanced):
+
+| Dataset | Received | Accepted | Duplicate | Rejected | Warning rows | Warning rules |
+|---|---|---|---|---|---|---|
+| departments | 10 | 10 | 0 | 0 | 0 | 0 |
+| employees | 100 | 100 | 0 | 0 | 0 | 0 |
+| documents | 1000 | 1000 | 0 | 0 | 2 | 2 |
+| document_versions | 2499 | 2499 | 0 | 0 | 1 | 1 |
+| records | 1000 | 999 | 0 | 1 (rate 0.001) | 0 | 1 |
+| document_activities | 5001 | 5000 | 1 | 0 | 0 | 1 |
+
+**Replay (both scenarios):** `COMPLETED` again with the same outcomes. Every `WRITTEN`
+row shows 0 inserted, 0 updated and 0 deleted. Stored Gold rows are unchanged, and
+`audit.gold_runs` gains one attempt.
+
+### 9.14 Verification SQL
+
+`sql/gold_reports.sql` is read-only and written for `workspace.gold_small`. Replace
+`gold_small` with `gold` and `silver_small` with `silver` for the demo; skip the workflow
+queries there.
+
+- Part A: the six reports and two review lists (ownership exceptions, documents expiring
+  within 30 days).
+- Part B: the latest attempt and its rule outcomes, changes per attempt (replay), grains,
+  stored rows per date, one snapshot row per document, summary totals, workflow totals,
+  durations, dates in `dim_date`, the reconciliation summary against the selected T9
+  attempt, row accounting, and the activity fact against Silver.
+
+Except for B1–B3, B5, B7 and B13 (which list values), every part B query should return
+no rows.
+
+### 9.15 Observed results
+
+**Owner-verified.** The environment was:
+
+- Databricks Free Edition;
+- serverless notebook compute;
+- a Serverless SQL Warehouse;
+- Unity Catalog, catalog `workspace`;
+- notebook `05_gold`, reporting date 2026-12-30.
+
+The owner executed the runs and the SQL; this section only records them.
+
+| Batch → Gold namespace | First run | Replay | Outcome |
+|---|---|---|---|
+| `demo-live-001` → `workspace.gold` | `0b2360ed845247e4a426048776671d5c` | `95f50b0401184ccca43e0285e436ef1f` | Both `COMPLETED` |
+| `small-faulty-live-001` → `workspace.gold_small` | `5da8b26ca8514d0b81a105ab33468d6b` | `32822f9df36347e29e40c14ddaf62b4c` | Both `COMPLETED` |
+
+**Demo (`workspace.gold`), 10 tables:**
+
+| Table | Rows |
+|---|---|
+| `dim_department`, `dim_employee`, `dim_document` | 2, 3, 4 |
+| `dim_date` | 4017 (2017-01-01 to 2027-12-31) |
+| `fact_document_snapshot` | 4 |
+| `document_summary`, `ownership_summary`, `expiry_summary` | 3, 4, 7 |
+| `reconciliation_summary`, `data_quality_summary` | 7, 3 |
+
+- **Documents:** four in total, three ACTIVE and one ARCHIVED.
+- **Ownership:** two active exceptions, DEP001 one `INACTIVE_OWNER` and DEP002 one
+  `MISSING_OWNER`. DOC004 (ARCHIVED) is excluded from the active exceptions.
+- **Expiry:** two documents in `LATER`, two in `NO_DATE`.
+- **Accounting:** all three source datasets balanced.
+- **Reconciliation:** every rule the demo cannot evaluate is `SKIPPED` with NULL
+  measures, not zero.
+- **Storage:** Delta format confirmed for `fact_document_snapshot`.
+- **Replay:** all ten tables reported 0 inserted, 0 updated and 0 deleted.
+
+**Full (`workspace.gold_small`), 13 tables.** The upstream runs selected were:
+
+- Silver run `0fc074fed978471e8ab0cf954fbae4a2`;
+- quality attempt `994cd87615b14cefbc19cf3958ce505c`;
+- reconciliation attempt `44b8f42a4e4f4b5f83141da8efd032a0`.
+
+All applicable upstream evidence and validation checks passed.
+
+| Table | Rows |
+|---|---|
+| `dim_department`, `dim_employee`, `dim_document` | 10, 100, 1000 |
+| `dim_date` | 9131 |
+| `fact_document_activity` | 5000 |
+| `fact_document_workflow` | 1091 |
+| `fact_document_snapshot` | 1000 |
+| `document_summary`, `ownership_summary`, `expiry_summary` | 50, 12, 7 |
+| `reconciliation_summary`, `workflow_summary`, `data_quality_summary` | 7, 10, 6 |
+
+The 13 tables hold 17,424 rows in total. This is a sum of rows across tables with
+different grains (dimensions, facts and summaries), not a count of any one business
+entity. It equals the rows `KEYS_UNIQUE` evaluates.
+
+- **Documents:** 1000, of which 641 ACTIVE.
+- **Activities:** 5000 distinct activity facts.
+- **Workflow attempts:** 1091 in total: 848 approved, 135 rejected and 108 pending, with
+  zero invalid and zero ambiguous attempts.
+- **Ownership exceptions:**
+  - DOC000005, DEP009, `INACTIVE_OWNER`;
+  - DOC000006, DEP007, `MISSING_OWNER`.
+- **Expiry:** EXPIRED 161, 0-7 0, 8-30 1, 31-60 12, 61-90 10, LATER 481, NO_DATE 335.
+  DOC000179 expires in exactly 30 days, the upper limit of the `8-30` bucket.
+- **Reconciliation:** only the applicable completed attempt was counted. It gives
+  `ARCHIVE_CONFLICT` 1, `MISSING_DMS` 1, `MISSING_RMS` 1, `QUARANTINED_RMS` 1, and 0 for
+  `VERSION_MISMATCH`, `INVALID_SEQUENCE` and `QUARANTINED_DMS`: four findings, with no
+  inflation from historical attempts.
+- **Quality accounting:** received 9610, accepted 9608, duplicate 1, superseded 0,
+  rejected 1. All six source datasets balanced.
+
+**SQL verification (`sql/gold_reports.sql` part B, full namespace):**
+
+| Check | Result |
+|---|---|
+| B4 grain, repeated keys | No rows |
+| B6 one snapshot row per document | No rows |
+| B7 summary totals against the snapshot | Every difference 0 (document, ownership, active ownership, expiry, active expiry) |
+| B8 workflow summary against the fact | No rows |
+| B9 durations | No rows |
+| B10 dates in `dim_date` | No rows |
+| B11 reconciliation summary against the selected T9 attempt | No rows |
+| B12 row accounting | No rows |
+| B13 activities | Silver 5000, Gold 5000, distinct Gold activity IDs 5000 |
+
+The SQL results were collected before the final full replay. That replay is verified by
+its notebook execution summary: all thirteen tables completed with 0 inserted, 0 updated
+and 0 deleted, and every stored row count was unchanged.
+
+**Not recorded live:**
+
+- the per-department mean approval durations (9.13 lists their local expectations; they
+  are not claimed as independently verified);
+- part B results for the demo namespace, apart from the Delta format check.
+
+### 9.16 Limitations and unverified scenarios
+
+| Scenario | Status |
+|---|---|
+| Model, reports, gates, replay, reporting dates, isolation, preflight | Local automated tests (81 tests); first runs and replays of both live batches owner-verified (9.15) |
+| Spark engine (`gold_spark.build`) | No local Spark. On Databricks all four attempts completed (the notebook writes only after its engine self-check passes), and the recorded counts match the reference expectations |
+| Delta `MERGE` writes, including `WHEN NOT MATCHED BY SOURCE` | Owner-verified on serverless: first runs inserted, and replays reported 0 inserted, updated and deleted. A vanished group deleted for one date is covered only by local tests |
+| Exact mean approval durations | Not recorded live; local expectations only (9.13) |
+| A blocked or failed Gold attempt | Not observed live: all four attempts completed. Covered by local tests only |
+| A second reporting date stored beside the first | Not run live; local tests only |
+| Cross-table atomicity and publication | Not provided (9.7); T12 |
+| A new reporting date | Needs T8 and T9 rerun for that date first |
+| Point-in-time history | Dimensions and the activity and workflow facts hold the latest state (no SCD2). Only the snapshot and summaries are per date |
+| Rows deleted from Silver | Upsert tables keep them and the stored-row check fails the attempt; no automatic removal |
+| Incremental processing, watermarks, controlled publication, failure recovery, concurrent runs, the scale profile, performance | Not supported, run or measured (T11–T13) |
+| Power BI, dashboards, scheduling | Not built |
+
+### 9.17 Troubleshooting and recovery
+
+| Symptom | Cause and fix |
+|---|---|
+| `ModuleNotFoundError: gold_support` or a T6–T9 module | Import all nine modules as files into the notebook's folder (9.10) |
+| `parameters FAIL` mentioning `schema_mapping.gold` | Add `"gold": "gold"` (demo) or `"gold": "gold_small"` (small) to the mapping |
+| `schema.gold FAIL` | The Gold schema does not exist or is not visible: create it (9.9) |
+| `gold.table FAIL` | A Gold table or `gold_runs` exists with other columns. Do not alter or drop it; use another schema or `table_prefix` |
+| `gold.namespace_binding FAIL` | This Gold namespace already reports another Silver namespace or profile; use the mapping of 9.11 |
+| `gold.run_id FAIL` | Leave `run_id` empty |
+| `audit.evidence FAIL` | An upstream audit table exists with other columns; investigate before continuing |
+| `bronze.batch_identity FAIL` | The `profile` widget does not match the batch |
+| `Engine self-check FAILED` | Spark and the reference disagree on the probe. Nothing was written; record the message and report it as a defect |
+| `BLOCKED` on `SILVER_RUN_EVIDENCE` | Run `02_silver` for the batch, or use the batch the namespace holds |
+| `BLOCKED` on `QUALITY_GATE_EVIDENCE` | Stale, failed or mismatched quality attempt: run `03_quality`, then `04_reconcile`, then `05_gold` |
+| `BLOCKED` on `RECONCILIATION_EVIDENCE` | The latest T9 attempt is blocked, failed, unfinished, stale, for another date, or has incomplete findings: rerun `04_reconcile` |
+| `BLOCKED` on `SILVER_STATE` | A Silver table is missing or changed, or rows of another batch remain; investigate with the 6.16 queries |
+| A validation `FAIL` | A model defect or inconsistent Silver state; nothing was written. Record the `detail` |
+| `... rows stored, ... expected` | A table holds rows Silver no longer has, or a write was partial. Investigate before rerunning; never delete rows by hand without review |
+| `TypeError: field ...: ... can not accept ...` | A value has the wrong Python type for its column; report it as a defect (the T8 lesson) |
+| A `FAILED` event or no `COMPLETED` | Some tables may be updated, others not. Rerun with `run_id` empty: the MERGEs converge |
+| More rows than expected in a summary | Filter on `reporting_date`: each date keeps its own rows |
