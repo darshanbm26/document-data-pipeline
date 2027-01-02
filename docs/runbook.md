@@ -12,16 +12,19 @@ their real results recorded here.
 - source extraction into verified batches (T5, merged through PR #10)
 - the Databricks Bronze notebooks (T6, section 5, merged through PR #11)
 - the Databricks Silver notebook (T7, section 6, merged through PR #12)
-- the Databricks quality notebook (T8, section 7; verified on Databricks, GitHub Actions
-  run and merge pending)
+- the Databricks quality notebook (T8, section 7; verified on Databricks, merged through
+  PR #13)
+- the Databricks reconciliation notebook (T9, section 8; verified on Databricks, GitHub
+  Actions run and merge pending)
 
 The T6 Bronze load has been run on Databricks by the repository owner for the demo batch
 and the full six-dataset small batch, including an identical replay of each (section
 5.13). The T7 Silver notebook has been run on Databricks by the repository owner for the
 same two batches, again with an identical replay of each (section 6.17). The T8 quality
 notebook has been run on Databricks by the repository owner for both batches, with a
-replay of each (section 7.15). Reconciliation (T9), Gold (T10) and the rest of the pipeline have not
-been built; later layers will add their own sections.
+replay of each (section 7.15). The T9 reconciliation notebook has been run on Databricks
+by the repository owner for both batches, with a replay of each (section 8.15). Gold (T10) and the rest
+of the pipeline have not been built; later layers will add their own sections.
 
 ## 1. DMS MySQL schema (T2)
 
@@ -2895,8 +2898,8 @@ The owner ran `03_quality` for `demo-live-001` and `small-faulty-live-001`, a fi
 attempt and a replay of each, on Databricks Free Edition serverless notebook compute,
 with SQL checks in a Serverless Starter SQL Warehouse. The first demo attempt failed
 while creating the audit table (`KeyError: 'double'`); after the fix, all four attempts
-succeeded and matched the locally derived expected results (7.13) exactly (7.15). The
-GitHub Actions run and the merge are pending.
+succeeded and matched the locally derived expected results (7.13) exactly (7.15). T8
+was merged through PR #13.
 
 Not observed on Databricks: a failing gate, incremental feeds, the scale profile,
 concurrent runs and downstream enforcement of the gate (7.16).
@@ -3079,10 +3082,11 @@ The only thresholds are the two of section 19; no other limit is applied.
 ### 7.8 The gate and dependent processing
 
 The notebook raises `QualityGateFailed` after recording the results when the gate fails,
-so a job stops and a person running the next notebook sees the failure. `04_reconcile`,
-`05_gold` and `06_publish` do not exist yet (T9 to T12); they must check the latest
-`QUALITY_GATE` row for their batch and namespace and refuse to run unless it is `PASS`.
-Warnings never raise.
+so a job stops and a person running the next notebook sees the failure. `04_reconcile`
+(T9, section 8.3) checks the latest quality attempt of its namespace and refuses to
+compare unless its `QUALITY_GATE` is `PASS` for the current Silver run (implemented and
+tested locally, not yet run on Databricks). `05_gold` and `06_publish` do not exist yet
+(T10 to T12). Warnings never raise.
 
 ### 7.9 Required resources and permissions
 
@@ -3403,7 +3407,7 @@ results per attempt (7.7).
 | Incremental feeds | None exist (T11); the zero-change rule is tested locally only |
 | Evaluating an older batch after a newer one | Refused by design (7.3); quality follows the current state |
 | Concurrent `02_silver` and `03_quality` runs on one namespace | Not supported; no lock |
-| Dependent notebooks honouring the gate | They do not exist yet (T9–T12) |
+| Dependent notebooks honouring the gate | `04_reconcile` enforces it (T9, local tests only, 8.3); Gold and publication do not exist yet (T10–T12) |
 | Duplicate samples | Collapsed duplicates are not stored in Silver, so `DUPLICATES_COLLAPSED` has no sample keys |
 | Performance | Not measured. Serverless compute does not cache DataFrames, so each measurement re-reads its table; adequate for 9,610 rows |
 
@@ -3427,4 +3431,648 @@ results per attempt (7.7).
 | `KeyError: 'double'` in "Record the results" | **Observed in the first live demo attempt (7.15) and resolved.** The inherited T7 `ensure_table` built the schema without a `double` type. If it appears again, the workspace still holds the `quality_spark.py` from before the fix. Re-import `quality_spark.py` (and `quality_support.py`), detach and reattach or restart the Python process so the module is reloaded, then **Run all** with `run_id` empty. Nothing was written by the failed attempt |
 | `TypeError: field ...: double can not accept ...` | A result value has the wrong Python type for its column; report the message as a defect. Numeric results are never converted to strings |
 | `... result rows stored ..., ... expected` | The write did not store the attempt completely. Rerun with a new `run_id`; report the message |
+| The notebook stopped before the write | Nothing was recorded; rerun. Reads have no side effects |
+
+## 8. Databricks cross-system reconciliation (T9)
+
+**Status: implemented, tested locally, and run on Databricks by the repository owner.**
+The owner ran `04_reconcile` for `demo-live-001` and `small-faulty-live-001`, a first
+attempt and a replay of each, on Databricks Free Edition serverless notebook compute,
+with SQL checks in a Serverless SQL Warehouse. Preflight and the Spark engine self-check
+passed, all four attempts `COMPLETED`, and every outcome matched the locally derived
+expected results (8.13) exactly (8.15). The GitHub Actions run and the merge are pending.
+
+Not observed on Databricks: a blocked attempt, incremental reconciliation, concurrent
+runs, the scale profile, Gold and end-to-end publication (8.16).
+
+| Label | Meaning |
+|---|---|
+| **Local automated tests** | `pytest` on WSL: `tests/unit/test_reconcile_support.py` (reference engine, gates, fixtures) and `tests/unit/test_reconcile_spark_write.py` (write path with the T8 pyspark stand-in); no Spark or Delta |
+| **Expected** | Derived locally from the reference engines and the live batches' extracted files, before the live runs |
+| **Owner-verified** | Run by the repository owner on Databricks; recorded in 8.15 |
+| **Suggested** | A query or step whose result has not been recorded |
+
+### 8.1 Purpose and boundaries
+
+`notebooks/04_reconcile.py` compares the systems for one batch and reports where they
+disagree, for human review (architecture sections 5, 16 and 20). T9 acceptance (section
+24): **missing and conflicting records match expected keys.**
+
+System ownership (section 5): DMS owns lifecycle status, RMS owns archival and retention,
+EMS owns employment status, WMS owns approval events. When two systems disagree, both
+values are kept in the finding. Nothing is corrected: no source system, Bronze table,
+Silver business table, quarantine row or T8 result is changed.
+
+It reads, and never writes:
+
+- `<audit>.bronze_deliveries` (T6), `<audit>.silver_runs` (T7) and
+  `<audit>.data_quality_results` (T8);
+- the compared Silver tables and `quarantine_records` of the namespace (T7).
+
+It writes only `<silver>.reconciliation_results` and `<audit>.reconciliation_runs`.
+
+Out of scope, by task:
+
+| Not in T9 | Task |
+|---|---|
+| `gold.reconciliation_summary` (distinct documents per issue type) and other reports | T10 |
+| Publication record; Gold refusing to run without a completed reconciliation | T10–T12 |
+| Watermarks, incremental feeds, hard deletes and tombstones | T11 |
+| Scheduling, locks between notebooks | T11–T12 |
+
+### 8.2 Files and the two engines
+
+| File | Import as | Role |
+|---|---|---|
+| `notebooks/04_reconcile.py` | Databricks notebook | Widgets, preflight, engine self-check, upstream checks, reconciliation, write |
+| `notebooks/reconcile_support.py` | Python workspace file | Rule catalogue, quality-gate and alignment decisions, evaluation, preflight, a pure-Python reference engine and the synthetic probe. No Spark; covered by local pytest |
+| `notebooks/reconcile_spark.py` | Python workspace file | The same facts with DataFrame joins, aggregations and one window; evidence reads and the two insert-only `MERGE` writes. Databricks only |
+| `bronze_support.py`, `silver_support.py`, `silver_spark.py`, `quality_support.py`, `quality_spark.py` | Python workspace files (already imported for T6–T8) | Contracts, Silver layout, Silver-run selection, the T8 store and type map; reused, not changed |
+
+Both engines produce the same facts: rows from other batches per compared dataset,
+repeated `document_id` values on each side, the rows evaluated per rule, two notes
+(optional registrations absent, compatible EXPIRED/ARCHIVED pairs) and the sorted
+findings. The Spark engine uses joins, aggregates and one window; no UDF, `toPandas` or
+row loop, and only aggregates and the findings are collected. Before any write,
+`04_reconcile` runs both on a synthetic probe state in which every finding rule fires,
+and stops if they differ.
+
+### 8.3 Upstream evidence and the quality gate
+
+T9 runs only on a Silver state that T8 has verified. Two blocking preconditions decide
+that from the audit tables, before any Silver row is read:
+
+- **`SILVER_RUN_EVIDENCE`:** the namespace's latest Silver run (by its `STARTED` event)
+  must be a `COMPLETED` run of the requested batch. This is the same selection as T8
+  (7.3); a `FAILED` or unfinished run, or a namespace that now holds another batch,
+  blocks.
+- **`QUALITY_GATE_EVIDENCE`:** among the `data_quality_results` rows of the same
+  `silver_namespace`, the **latest quality attempt** (by its latest `evaluated_utc`, then
+  `run_id`) must:
+  - have evaluated exactly that Silver run (`silver_run_id`);
+  - be for the same `batch_id`, `profile`, `variant`, `mode` and `reporting_date` as this
+    run (the variant comes from the Bronze delivery log);
+  - have exactly one `QUALITY_GATE` row, with `status = PASS`, and no blocking `FAIL` or
+    `NOT_EVALUATED` row;
+  - have rows that agree on their Silver run and identity.
+
+  Only the latest attempt counts. If it failed, an older passing attempt is **not** used
+  instead. If it evaluated an older Silver run (for example `02_silver` was replayed and
+  `03_quality` was not run again), the stale evidence cannot authorize the newer state.
+  A missing table or no attempt for the namespace blocks too. `WARN` rows never block;
+  their count is shown in the detail.
+
+### 8.4 Snapshot alignment
+
+Section 20: "Compare only aligned snapshots. Report delayed feeds before judging
+conflicts." `SNAPSHOT_ALIGNMENT` (blocking) checks every compared dataset:
+
+| Check | Catches |
+|---|---|
+| One completed Bronze delivery with one fingerprint | Missing or unfinished delivery |
+| All compared deliveries share one `extraction_run_id` and `as_of_utc` | A delayed feed from another extraction |
+| The Silver run has exactly one `COMPLETED` event for the dataset, with counts | Incomplete Silver processing |
+| That event's `received` is not 0 | An empty full snapshot: absences cannot be judged |
+| `received` equals the delivery's manifest count | A partial feed |
+| The Silver table exists with the expected columns; `quarantine_records` too | Missing tables; quarantined counterparts could not be told from absent rows |
+| Every current Silver row has `batch_id` = this batch | Rows left from another delivery: the state is not one snapshot |
+
+The last check reads the Silver tables, so it runs only after the first two
+preconditions and the other alignment checks pass. Every current delivery is a full
+snapshot (T5), so in a namespace that holds one batch every row carries that batch's ID.
+
+`ONE_CURRENT_RECORD` (blocking; section 20: "after confirming one current record per
+side"): `document_id` is unique in `documents` and in `records`. Silver already enforces
+both; T9 checks again because a repeated key would multiply a comparison.
+
+If any precondition fails, the attempt is **`BLOCKED`**: every finding rule is recorded
+as `NOT_EVALUATED`, no finding is written, and the notebook raises
+`ReconciliationBlocked` after recording the reasons.
+
+### 8.5 Reconciliation rules
+
+All findings have severity `WARNING`: they are issues for human review and never block.
+Datasets outside the mode make a rule `SKIPPED` (section 16: "Demo runs only relevant
+checks").
+
+| Rule | Compares | Outcome |
+|---|---|---|
+| `ARCHIVE_CONFLICT` | documents ⟷ records (full outer join on `document_id`) | DMS `ACTIVE` with RMS `ARCHIVED`, or DMS `ARCHIVED` with RMS `ACTIVE`. DMS `EXPIRED` with RMS `ARCHIVED` is compatible and counted in the detail |
+| `MISSING_RMS` | documents ⟷ records | An `ACTIVE`, `ARCHIVED` or `EXPIRED` document with no current record and no quarantined record. `DRAFT` and `PENDING` without a record: registration optional, no finding (counted in the detail) |
+| `QUARANTINED_RMS` | documents ⟷ records and the batch's quarantine | As `MISSING_RMS`, but the batch delivered a record for the document that Silver quarantined |
+| `MISSING_DMS` | records ⟷ documents | A current record whose `document_id` is not a current document, with no quarantined document |
+| `QUARANTINED_DMS` | records ⟷ documents and the batch's quarantine | As `MISSING_DMS`, but the document was delivered and quarantined |
+| `VERSION_MISMATCH` | documents ⟷ document_versions | `current_version` differs from the highest valid (Silver) `version_number` of the document, or the document has no valid version. A gap below the highest version is not a mismatch |
+| `INVALID_SEQUENCE` | document_activities | A decision (`APPROVED` or `REJECTED`) with no earlier `SUBMITTED` in the same document and workflow, after an earlier decision in that workflow, or with no workflow |
+
+Decisions:
+
+- **Lifecycle pairs not listed in section 20** (for example `DRAFT` with RMS `ARCHIVED`,
+  or an unknown `archive_status`) are not judged: the architecture defines no outcome
+  for them.
+- **Quarantined counterparts** (section 20: "If a counterpart was quarantined, report
+  that separately from an absent source row"): the counterpart's `document_id` is read
+  from the quarantined row's `original_payload` (`$.document_id`, trimmed as Silver
+  trims), for rows of **this batch** only. The finding references the quarantine row by
+  `counterpart_dataset`, `counterpart_keys` (its business key, or `row N` when the ID
+  was missing) and `counterpart_reasons`; the quarantine row itself is not changed. A
+  quarantined registration of a `DRAFT` or `PENDING` document is no finding, as the
+  registration is optional.
+- **Version history:** only Silver versions count, so a quarantined version is not
+  "valid history". Version gaps are T7/T8 findings (`VERSION_GAP`, `VERSION_GAPS`).
+- **Decisions not named by the architecture** (kept as implemented and owner-verified
+  on the live batches): the codes `QUARANTINED_RMS` and `QUARANTINED_DMS` (section 20
+  asks for a separate report but names no code); a `REJECTED` decision without a
+  submission is also `INVALID_SEQUENCE` (section 20 names approval, section 5 asks to
+  "flag missing submissions and conflicting sequences"); lifecycle pairs without a
+  section 20 outcome are not judged.
+- **Missing versus quarantined:** a `MISSING_*` finding means the counterpart was not
+  delivered at all in a complete, aligned snapshot: a gap in the other system. A
+  `QUARANTINED_*` finding means the counterpart was delivered but rejected by Silver:
+  a data error to fix at the source, which is already visible in the quarantine and in
+  T8 (`REJECTED_*`). Reporting it as missing would send the reviewer to the wrong system.
+  DOC000007 is the live example: REC000007 was delivered with `retention_end_date`
+  2027-02-30.
+- **Workflow order:** events are ordered by `activity_timestamp`, then `activity_id`, so
+  equal timestamps order deterministically. Pairing is within one document **and** one
+  workflow: a resubmission uses a new workflow ID (section 3), and a submission in
+  another workflow or document never pairs with a decision. `CREATED` and `VIEWED`
+  events are ignored. A workflow left open (submitted, no decision) is a pending
+  attempt, not an invalid sequence.
+
+### 8.6 Multiple issues per document
+
+Section 20 allows several distinct issues per document. A finding is one row per attempt,
+document and rule (`run_id`, `document_id`, `rule_code`): a document can have, for
+example, `ARCHIVE_CONFLICT`, `VERSION_MISMATCH` and `INVALID_SEQUENCE` rows in one
+attempt. Several invalid decisions of one document are one `INVALID_SEQUENCE` row with
+all their `workflow_ids` and `activity_ids`. The same key never appears twice in one
+attempt; the evaluation raises before writing if it would.
+
+### 8.7 Output tables and replay behaviour
+
+**`<silver>.reconciliation_results`** (in the Silver schema of the namespace, so demo and
+small findings never meet), one row per attempt, document and rule:
+
+| Column | Type | Meaning |
+|---|---|---|
+| `run_id` | string | This reconciliation attempt |
+| `silver_run_id`, `quality_run_id` | string | The Silver run compared and the quality attempt that authorized it |
+| `batch_id`, `profile`, `variant`, `mode`, `silver_namespace` | string | Scenario |
+| `reporting_date` | date | Widget value |
+| `document_id`, `rule_code` | string | The issue |
+| `record_id` | string | RMS record involved (ARCHIVE_CONFLICT, MISSING_DMS, QUARANTINED_DMS) |
+| `dms_document_status`, `rms_archive_status` | string | Source values of both sides |
+| `dms_current_version`, `max_version_number` | int | DMS current version and highest valid version (NULL: none) |
+| `workflow_ids`, `activity_ids` | array<string> | Invalid workflows and decision events |
+| `counterpart_dataset`, `counterpart_keys`, `counterpart_reasons` | string, array<string>, array<string> | The quarantined counterpart |
+| `category`, `severity` | string | `DMS_RMS`, `VERSIONS` or `WORKFLOW`; `WARNING` |
+| `detail` | string | Readable explanation with both values |
+| `detected_utc` | timestamp | Detection time of the attempt |
+
+Arrays are empty, never NULL, when they do not apply.
+
+**`<audit>.reconciliation_runs`**, the attempt's run log (the same identity columns, then
+`rule_code`, `category`, `severity`, `status`, `evaluated`, `issues`, `detail`,
+`event_utc`):
+
+- `rule_code = 'ALL'`, `status = 'STARTED'`: written before the findings.
+- One row per rule: the four preconditions and seven finding rules, with `PASS`, `WARN`
+  (findings exist), `FAIL`, `NOT_EVALUATED` or `SKIPPED`, the rows evaluated and the
+  issues found.
+- `rule_code = 'ALL'`, `status = 'COMPLETED'`, `'BLOCKED'` or `'FAILED'`.
+
+Both tables are written with an insert-only `MERGE` (keys `run_id, document_id,
+rule_code` and `run_id, rule_code, status`). Missing tables are created with the default
+writer mode and the T8 type map, which covers every column type (see the T8 `KeyError:
+'double'`, 7.15). Shared tables are never overwritten.
+
+**How attempts are represented:**
+
+| Situation | Run log | Findings |
+|---|---|---|
+| Completed attempt with findings | `STARTED`, 11 rule rows, `COMPLETED` | One row per document and rule |
+| Completed attempt with zero findings | `STARTED`, 11 rule rows (no `WARN`), `COMPLETED` with "0 finding(s)" | None |
+| Blocked attempt | `STARTED`, 11 rule rows with the reasons, `BLOCKED` | None |
+| Attempt that never finished | `STARTED` only | Possibly some rows; ignore them |
+| Failed write | `STARTED`, `FAILED` with a sanitized error | Possibly some rows; ignore them |
+| Identical replay | A new `run_id` with the same outcomes | The same findings under the new `run_id` |
+
+Why the history grows while the findings stay the same: a finding is evidence of one
+attempt, keyed by its `run_id`, not a business row keyed by document. A replay compares
+the same unchanged Silver state, so it finds the same issues and records them under its
+own `run_id` (owner-verified: 4 findings and 13 run-log rows per full attempt, 8 stored
+findings after the replay). Silver, the quarantine and the T8 results are only read, so
+they are unchanged.
+
+Readers use only attempts with a `COMPLETED` event and take the latest per namespace.
+Earlier attempts stay as history and are never updated, so the findings table grows by
+one set of rows per attempt, while Silver business tables are unchanged by
+reconciliation. Rerunning a cell with the same `run_id` inserts nothing new, and a
+reused `run_id` is refused by preflight.
+
+### 8.8 Dependent processing
+
+`04_reconcile` raises on a blocked attempt, so a job stops and a person running the next
+notebook sees the failure. `05_gold` and `06_publish` do not exist yet (T10–T12); they
+must use the latest `COMPLETED` reconciliation attempt of their namespace and refuse to
+run without one. Findings never raise.
+
+### 8.9 Required resources and permissions
+
+No new schema. In addition to sections 5.2, 6.11 and 7.9:
+
+| Object | Privileges |
+|---|---|
+| `workspace.silver`, `workspace.silver_small` | `USE SCHEMA`, `SELECT`, `CREATE TABLE`, `MODIFY` (creates and writes `reconciliation_results`) |
+| `workspace.audit` | `USE SCHEMA`, `SELECT`, `CREATE TABLE`, `MODIFY` (creates and writes `reconciliation_runs`) |
+
+### 8.10 Import the notebook and modules
+
+Add three files to the workspace folder that already holds the T6–T8 sources (manual
+workspace import; **owner-verified**):
+
+| File | Import as |
+|---|---|
+| `04_reconcile.py` | Databricks notebook |
+| `reconcile_support.py` | Python workspace **file** |
+| `reconcile_spark.py` | Python workspace **file** |
+
+`bronze_support.py`, `silver_support.py`, `silver_spark.py`, `quality_support.py` and
+`quality_spark.py` must be in the same folder: the reconciliation modules import them.
+Re-import after any repository change, then detach and reattach (or restart Python) so
+modules are reloaded. Attach serverless compute.
+
+### 8.11 Widget values
+
+The same widgets and values as `02_silver` and `03_quality` (6.13, 7.11):
+
+```text
+# demo-live-001 -> reconciles workspace.silver
+catalog         workspace
+schema_mapping  {"bronze":"bronze","silver":"silver","audit":"audit"}
+profile         demo
+batch_id        demo-live-001
+reporting_date  2026-12-30
+table_prefix    (empty)
+run_id          (empty: a new ID is generated per attempt)
+
+# small-faulty-live-001 -> reconciles workspace.silver_small
+catalog         workspace
+schema_mapping  {"bronze":"bronze","silver":"silver_small","audit":"audit"}
+profile         small
+batch_id        small-faulty-live-001
+reporting_date  2026-12-30
+table_prefix    (empty)
+run_id          (empty)
+```
+
+### 8.12 Run order
+
+1. Import the files (8.10). No `02_silver` or `03_quality` rerun is needed: the runs
+   recorded in 6.17 and 7.15 are the latest of both namespaces. If `02_silver` is
+   replayed, run `03_quality` again before `04_reconcile`, or it blocks (stale evidence).
+2. **Demo, first attempt:** open `04_reconcile`, run the first cells to create the
+   widgets, enter the demo values, then **Run all**. Check: preflight without FAIL, the
+   engine self-check passes, the printed outcomes match 8.13, `COMPLETED`.
+3. **Demo, replay:** **Run all** again with the same values (`run_id` empty).
+4. **Full, first attempt and replay:** the same with the small values.
+5. Run the 8.14 queries and record everything in 8.15 (**owner-verified**, as described).
+
+### 8.13 Expected results
+
+Derived locally, before the live runs: the live batches' extracted files went through the
+T6 reader, the T7 Silver reference, the T8 evaluation and the T9 reference engine. The
+owner-verified results in 8.15 match every figure below.
+
+Upstream evidence the attempts should use (the latest verified runs, 6.17 and 7.15):
+
+| Batch | Silver run | Quality attempt |
+|---|---|---|
+| `demo-live-001` | `22df31f33ddc437a84a7974bac5c6b3d` | `c06b11302ce04c47b6ae059038ba6a6e` |
+| `small-faulty-live-001` | `0fc074fed978471e8ab0cf954fbae4a2` | `994cd87615b14cefbc19cf3958ce505c` |
+
+These are execution evidence, not configuration: the notebook selects them from the
+audit tables.
+
+**Demo (`workspace.silver`), each attempt:** `COMPLETED`, 0 findings.
+
+| Rule | Status | Evaluated | Issues |
+|---|---|---:|---:|
+| `SILVER_RUN_EVIDENCE` | PASS | 1 | 0 |
+| `QUALITY_GATE_EVIDENCE` | PASS ("3 warning(s) do not block") | 1 | 0 |
+| `SNAPSHOT_ALIGNMENT`, `ONE_CURRENT_RECORD` and all 7 finding rules | SKIPPED (not part of demo mode) | NULL | NULL |
+
+No RMS, version or WMS data is part of the demo, so no `MISSING_RMS` or other finding
+is produced from the absent datasets.
+
+**Full (`workspace.silver_small`), each attempt:** `COMPLETED`, 4 findings for 4
+documents.
+
+| Rule | Status | Evaluated | Issues | Notes |
+|---|---|---:|---:|---|
+| `SILVER_RUN_EVIDENCE` | PASS | 1 | 0 | |
+| `QUALITY_GATE_EVIDENCE` | PASS | 1 | 0 | "5 warning(s) do not block" |
+| `SNAPSHOT_ALIGNMENT` | PASS | 4 | 0 | documents, document_versions, records, document_activities |
+| `ONE_CURRENT_RECORD` | PASS | 1999 | 0 | 1000 documents + 999 records |
+| `ARCHIVE_CONFLICT` | WARN | 998 | 1 | DOC000014; 105 compatible EXPIRED/ARCHIVED |
+| `MISSING_RMS` | WARN | 848 | 1 | DOC000010; 0 DRAFT or PENDING without registration |
+| `QUARANTINED_RMS` | WARN | 848 | 1 | DOC000007 |
+| `MISSING_DMS` | WARN | 999 | 1 | DOC001001 |
+| `QUARANTINED_DMS` | PASS | 999 | 0 | |
+| `VERSION_MISMATCH` | PASS | 1000 | 0 | DOC000002 has versions 1, 3, 4 and current version 4: a gap, not a mismatch |
+| `INVALID_SEQUENCE` | PASS | 983 | 0 | 848 approvals and 135 rejections, each after its submission |
+
+Findings:
+
+| `rule_code` | `document_id` | Source values |
+|---|---|---|
+| `ARCHIVE_CONFLICT` | DOC000014 | `record_id` REC000014, DMS `ACTIVE`, RMS `ARCHIVED` |
+| `MISSING_DMS` | DOC001001 | `record_id` REC001001, RMS `ACTIVE` |
+| `MISSING_RMS` | DOC000010 | DMS `ACTIVE` |
+| `QUARANTINED_RMS` | DOC000007 | DMS `ACTIVE`; counterpart `records`, key REC000007, reason `INVALID_DATE` (`retention_end_date` 2027-02-30) |
+
+The other T7/T8 findings are not T9 issues: DOC000005 (inactive owner) and DOC000006
+(missing owner) are ownership flags, VER0000005 is the version gap, and ACT0000001 was
+collapsed as an exact duplicate in Silver, so it cannot create an invalid sequence.
+
+**Per attempt:** 13 run log rows (`STARTED`, 11 rule rows, the final event). **After a
+first attempt and a replay of both batches:** 52 run log rows for four attempts,
+`workspace.silver.reconciliation_results` with 0 rows, and
+`workspace.silver_small.reconciliation_results` with 8 rows (the same 4 findings under
+two `run_id`s). The Silver business tables and the quarantine are unchanged.
+
+### 8.14 Verification SQL
+
+Read-only queries for the SQL Editor. The owner's final checks (8.15) covered the table
+format, attempts and their final status, incomplete attempts, run-log and finding totals,
+key uniqueness, replay consistency and the quality and Silver run linkage; the queries
+below reproduce them. Replace `silver_small` with `silver` for the demo namespace where a
+Silver table is named.
+
+```sql
+-- Totals (expected after two attempts per batch: 4 COMPLETED, 0 BLOCKED, 0 FAILED,
+-- 52 run-log rows).
+SELECT COUNT_IF(rule_code = 'ALL' AND status = 'COMPLETED') AS completed,
+       COUNT_IF(rule_code = 'ALL' AND status = 'BLOCKED') AS blocked,
+       COUNT_IF(rule_code = 'ALL' AND status = 'FAILED') AS failed,
+       COUNT(*) AS run_log_rows
+FROM workspace.audit.reconciliation_runs;
+
+-- Stored findings per namespace (expected: demo 0, full 8 across two run IDs).
+SELECT 'workspace.silver' AS namespace, COUNT(*) AS findings, COUNT(DISTINCT run_id) AS runs
+FROM workspace.silver.reconciliation_results
+UNION ALL
+SELECT 'workspace.silver_small', COUNT(*), COUNT(DISTINCT run_id)
+FROM workspace.silver_small.reconciliation_results;
+```
+
+```sql
+-- Both tables exist and are Delta.
+DESCRIBE DETAIL workspace.silver_small.reconciliation_results;
+DESCRIBE DETAIL workspace.audit.reconciliation_runs;
+
+-- Attempts: one row per attempt event (expect STARTED then COMPLETED per attempt).
+SELECT silver_namespace, batch_id, run_id, silver_run_id, quality_run_id, status,
+       detail, event_utc
+FROM workspace.audit.reconciliation_runs
+WHERE rule_code = 'ALL'
+ORDER BY event_utc, run_id, status;
+
+-- Attempts that never reached a final event (expect no rows).
+SELECT run_id, batch_id
+FROM workspace.audit.reconciliation_runs
+WHERE rule_code = 'ALL'
+GROUP BY run_id, batch_id
+HAVING COUNT_IF(status IN ('COMPLETED', 'BLOCKED', 'FAILED')) = 0;
+
+-- Rule outcomes of the latest COMPLETED attempt per namespace (expected: 8.13).
+WITH latest AS (
+  SELECT silver_namespace, MAX_BY(run_id, event_utc) AS run_id
+  FROM workspace.audit.reconciliation_runs
+  WHERE rule_code = 'ALL' AND status = 'COMPLETED'
+  GROUP BY silver_namespace
+)
+SELECT r.silver_namespace, r.rule_code, r.severity, r.status, r.evaluated, r.issues,
+       r.detail
+FROM workspace.audit.reconciliation_runs AS r
+JOIN latest USING (silver_namespace, run_id)
+WHERE r.rule_code <> 'ALL'
+ORDER BY r.silver_namespace, r.rule_code;
+
+-- Findings of the latest COMPLETED full attempt (expect the four rows of 8.13).
+WITH latest AS (
+  SELECT MAX_BY(run_id, event_utc) AS run_id
+  FROM workspace.audit.reconciliation_runs
+  WHERE rule_code = 'ALL' AND status = 'COMPLETED'
+    AND silver_namespace = 'workspace.silver_small.'
+)
+SELECT f.rule_code, f.document_id, f.record_id, f.dms_document_status,
+       f.rms_archive_status, f.dms_current_version, f.max_version_number,
+       f.workflow_ids, f.activity_ids, f.counterpart_dataset, f.counterpart_keys,
+       f.counterpart_reasons, f.detail
+FROM workspace.silver_small.reconciliation_results AS f
+JOIN latest USING (run_id)
+ORDER BY f.rule_code, f.document_id;
+
+-- Distinct documents per rule and attempt (expect 1 per WARN rule, per attempt).
+SELECT run_id, rule_code, COUNT(DISTINCT document_id) AS documents
+FROM workspace.silver_small.reconciliation_results
+GROUP BY run_id, rule_code
+ORDER BY run_id, rule_code;
+
+-- One row per attempt, document and rule (expect no rows).
+SELECT run_id, document_id, rule_code, COUNT(*) AS n
+FROM workspace.silver_small.reconciliation_results
+GROUP BY run_id, document_id, rule_code
+HAVING COUNT(*) > 1;
+
+-- Replays reproduce the findings (expect every finding in every COMPLETED attempt).
+WITH done AS (
+  SELECT run_id FROM workspace.audit.reconciliation_runs
+  WHERE rule_code = 'ALL' AND status = 'COMPLETED'
+    AND silver_namespace = 'workspace.silver_small.'
+)
+SELECT f.rule_code, f.document_id, COUNT(DISTINCT f.run_id) AS attempts,
+       (SELECT COUNT(*) FROM done) AS completed_attempts
+FROM workspace.silver_small.reconciliation_results AS f
+JOIN done USING (run_id)
+GROUP BY f.rule_code, f.document_id
+ORDER BY f.rule_code, f.document_id;
+
+-- Each completed attempt was authorized by a passing quality attempt of the same
+-- Silver run (expect gate_status PASS and same_silver_run true).
+SELECT r.run_id, r.batch_id, r.quality_run_id, q.status AS gate_status,
+       q.silver_run_id = r.silver_run_id AS same_silver_run
+FROM workspace.audit.reconciliation_runs AS r
+JOIN workspace.audit.data_quality_results AS q
+  ON q.run_id = r.quality_run_id AND q.rule_code = 'QUALITY_GATE'
+WHERE r.rule_code = 'ALL' AND r.status = 'COMPLETED'
+ORDER BY r.event_utc;
+```
+
+Independent cross-checks (*suggested*; computed from the Silver tables rather than from
+T9 results; the owner's earlier checks recorded 1000 documents, 999 records, 2499
+versions, 5000 activities and one quarantined record):
+
+```sql
+-- DMS and RMS with a full outer join: absences and archive conflicts.
+SELECT d.document_id, d.document_status, r.record_id, r.document_id AS rms_document_id,
+       r.archive_status
+FROM workspace.silver_small.documents AS d
+FULL OUTER JOIN workspace.silver_small.records AS r ON d.document_id = r.document_id
+WHERE (r.document_id IS NULL AND d.document_status IN ('ACTIVE', 'ARCHIVED', 'EXPIRED'))
+   OR d.document_id IS NULL
+   OR (d.document_status = 'ACTIVE' AND r.archive_status = 'ARCHIVED')
+   OR (d.document_status = 'ARCHIVED' AND r.archive_status = 'ACTIVE')
+ORDER BY COALESCE(d.document_id, r.document_id);
+
+-- Quarantined RMS counterparts of this batch.
+SELECT business_key, get_json_object(original_payload, '$.document_id') AS document_id,
+       reason_codes
+FROM workspace.silver_small.quarantine_records
+WHERE batch_id = 'small-faulty-live-001' AND dataset IN ('records', 'documents');
+
+-- current_version against the highest valid version (expect no rows).
+SELECT d.document_id, d.current_version, MAX(v.version_number) AS highest
+FROM workspace.silver_small.documents AS d
+LEFT JOIN workspace.silver_small.document_versions AS v USING (document_id)
+GROUP BY d.document_id, d.current_version
+HAVING MAX(v.version_number) IS NULL OR MAX(v.version_number) <> d.current_version;
+
+-- Decisions without an earlier submission in the same workflow (expect no rows).
+WITH e AS (
+  SELECT document_id, workflow_id, activity_id, activity_type,
+         SUM(CASE WHEN activity_type = 'SUBMITTED' THEN 1 ELSE 0 END) OVER w AS submitted,
+         SUM(CASE WHEN activity_type IN ('APPROVED', 'REJECTED') THEN 1 ELSE 0 END)
+           OVER w AS decided
+  FROM workspace.silver_small.document_activities
+  WINDOW w AS (PARTITION BY document_id, workflow_id
+               ORDER BY activity_timestamp, activity_id
+               ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
+)
+SELECT document_id, workflow_id, activity_id, activity_type
+FROM e
+WHERE activity_type IN ('APPROVED', 'REJECTED')
+  AND (workflow_id IS NULL OR COALESCE(submitted, 0) = 0 OR COALESCE(decided, 0) > 0);
+
+-- Every current row belongs to the batch (expect one row per dataset, the batch ID).
+SELECT 'documents' AS dataset, batch_id, COUNT(*) AS n
+  FROM workspace.silver_small.documents GROUP BY batch_id
+UNION ALL SELECT 'records', batch_id, COUNT(*)
+  FROM workspace.silver_small.records GROUP BY batch_id
+UNION ALL SELECT 'document_versions', batch_id, COUNT(*)
+  FROM workspace.silver_small.document_versions GROUP BY batch_id
+UNION ALL SELECT 'document_activities', batch_id, COUNT(*)
+  FROM workspace.silver_small.document_activities GROUP BY batch_id;
+```
+
+### 8.15 Observed results
+
+**Owner-verified.** The repository owner ran these on Databricks and reported the results
+below. This document only records them.
+
+| Item | Value |
+|---|---|
+| Workspace | Databricks Free Edition |
+| Compute | Serverless notebook compute; SQL checks in a Serverless SQL Warehouse |
+| Catalog | `workspace` |
+| Notebook | `04_reconcile`, with `reconcile_support.py` and `reconcile_spark.py` imported next to the T6–T8 sources |
+| Output tables | `workspace.silver.reconciliation_results`, `workspace.silver_small.reconciliation_results`, `workspace.audit.reconciliation_runs`; Delta format confirmed |
+| `reporting_date` | `2026-12-30` |
+
+#### Attempts
+
+| Batch → namespace | Silver run | Quality run | Reconciliation run | Attempt | Status | Findings |
+|---|---|---|---|---|---|---:|
+| `demo-live-001` → `workspace.silver` | `22df31f33ddc437a84a7974bac5c6b3d` | `c06b11302ce04c47b6ae059038ba6a6e` | `c0ba7e4d00714c4b94dff81d21232d30` | First | COMPLETED | 0 |
+| `demo-live-001` → `workspace.silver` | `22df31f33ddc437a84a7974bac5c6b3d` | `c06b11302ce04c47b6ae059038ba6a6e` | `a53589c262d94465b9d78d864e3226f0` | Replay | COMPLETED | 0 |
+| `small-faulty-live-001` → `workspace.silver_small` | `0fc074fed978471e8ab0cf954fbae4a2` | `994cd87615b14cefbc19cf3958ce505c` | `f6104076c7df4fcfb98fc8abd2730dc4` | First | COMPLETED | 4 |
+| `small-faulty-live-001` → `workspace.silver_small` | `0fc074fed978471e8ab0cf954fbae4a2` | `994cd87615b14cefbc19cf3958ce505c` | `44b8f42a4e4f4b5f83141da8efd032a0` | Replay | COMPLETED | 4 |
+
+**Demo, each attempt:** Silver and quality evidence passed; the other nine rules were
+`SKIPPED` because demo mode excludes records, versions and activities; zero findings.
+
+**Full, each attempt:** preflight and the Spark engine self-check passed.
+
+| Rule | Status | Evaluated | Issues |
+|---|---|---:|---:|
+| `SILVER_RUN_EVIDENCE` | PASS | 1 | 0 |
+| `QUALITY_GATE_EVIDENCE` | PASS | 1 | 0 |
+| `SNAPSHOT_ALIGNMENT` | PASS | 4 | 0 |
+| `ONE_CURRENT_RECORD` | PASS | 1999 | 0 |
+| `ARCHIVE_CONFLICT` | WARN | 998 (105 compatible EXPIRED/ARCHIVED) | 1 |
+| `MISSING_RMS` | WARN | 848 | 1 |
+| `QUARANTINED_RMS` | WARN | 848 | 1 |
+| `MISSING_DMS` | WARN | 999 | 1 |
+| `QUARANTINED_DMS` | PASS | 999 | 0 |
+| `VERSION_MISMATCH` | PASS | 1000 | 0 |
+| `INVALID_SEQUENCE` | PASS | 983 | 0 |
+
+Findings, identical in both full attempts (4 findings for 4 documents):
+
+| `rule_code` | `document_id` | Evidence |
+|---|---|---|
+| `ARCHIVE_CONFLICT` | DOC000014 | REC000014; DMS `ACTIVE`, RMS `ARCHIVED` |
+| `MISSING_DMS` | DOC001001 | REC001001: an RMS registration without a DMS document |
+| `MISSING_RMS` | DOC000010 | The required registration is genuinely absent |
+| `QUARANTINED_RMS` | DOC000007 | REC000007 was delivered but quarantined for `INVALID_DATE`; distinguished from an absent registration |
+
+DOC000002 has a version gap, but its current version matches its highest valid version,
+so it is correctly not a `VERSION_MISMATCH`.
+
+#### Final SQL verification
+
+- Two completed demo attempts and two completed full attempts; zero blocked and zero
+  failed attempts; no incomplete attempt.
+- 52 rows in `reconciliation_runs` (13 per attempt).
+- Zero demo findings; eight stored full findings, each expected finding exactly twice
+  under two distinct run IDs; no duplicate finding within an attempt.
+- Every completed attempt was linked to a passing quality attempt of the same Silver run.
+- `reconciliation_results` and `reconciliation_runs` are Delta tables.
+- Earlier checks: 504 quality result rows, 1000 Silver documents, 999 records, 2499
+  document versions, 5000 activities and one quarantined record.
+
+Replays grew the reconciliation history (a new `run_id` with the same findings) while
+the business findings and the Silver state stayed identical (8.7).
+
+### 8.16 Limitations and unverified scenarios
+
+| Scenario | Status |
+|---|---|
+| Rules, upstream gates, alignment, findings, replay, isolation, preflight | Local automated tests (78 tests: reference engine, fixtures through the real chain, write path with a pyspark stand-in) and owner-verified on Databricks for the two live batches |
+| Spark engine (`reconcile_spark.measure`) | Owner-verified: the engine self-check passed and the live results matched the reference in all four attempts |
+| Both writes on Delta | Owner-verified: table creation, insert-only `MERGE`, stored-row check, replay history |
+| Demo and full attempts and replays on Databricks | Owner-verified (8.15) |
+| A blocked attempt on live data (failed or stale quality evidence, misaligned snapshot, repeated keys) | Not observed live: both live batches pass. Covered by local tests only |
+| Rules that the live batches do not trigger (`QUARANTINED_DMS`, `VERSION_MISMATCH`, `INVALID_SEQUENCE`, `FAILED` events) | Local tests and the probe self-check only |
+| Lifecycle pairs without a section 20 outcome; unknown `archive_status` values | Not judged (8.5) |
+| Incremental reconciliation, deletions and namespaces that accumulate several full batches | Not supported yet (T11): a row not re-delivered keeps its old `batch_id`, so alignment blocks |
+| Concurrent runs of `02_silver`, `03_quality` and `04_reconcile` on one namespace | Not supported; no lock |
+| Gold and publication honouring the latest `COMPLETED` attempt | Not built (T10–T12) |
+| Severity levels | Every finding is `WARNING`; no priority between rules is defined by the architecture |
+| Scale profile and performance | Not run or measured. Findings are collected to the driver, adequate for the small batch |
+
+### 8.17 Troubleshooting and recovery
+
+| Symptom | Cause and fix |
+|---|---|
+| `ModuleNotFoundError: reconcile_support` or a T6–T8 module | Import all modules as files into the notebook's folder (8.10) |
+| `parameters FAIL` or `schema.* FAIL` | Use the 8.11 values; a mapped schema is missing or not visible |
+| `audit.evidence FAIL` | `bronze_deliveries`, `silver_runs` or `data_quality_results` exists with other columns; investigate before continuing |
+| `reconcile.table FAIL` | `reconciliation_results` or `reconciliation_runs` exists with other columns. Do not alter or drop it; use another schema or `table_prefix` |
+| `reconcile.run_id FAIL` | Leave `run_id` empty |
+| `bronze.batch_identity FAIL` | The `profile` widget does not match the batch |
+| `Engine self-check FAILED` | Spark and the reference disagree on the probe. Nothing was written; record the message and report it as a defect |
+| `BLOCKED` on `SILVER_RUN_EVIDENCE` | Run or rerun `02_silver` for the batch, or reconcile the batch the namespace now holds |
+| `BLOCKED` on `QUALITY_GATE_EVIDENCE`, "stale evidence" | Silver changed after the last quality attempt: run `03_quality`, then `04_reconcile` |
+| `BLOCKED` on `QUALITY_GATE_EVIDENCE`, "quality gate FAIL" | The latest quality attempt failed. Fix the cause and rerun `03_quality`; an older passing attempt is never used |
+| `BLOCKED` on `QUALITY_GATE_EVIDENCE`, a `batch_id`, `profile`, `variant` or `reporting_date` mismatch | The widgets differ from the quality attempt, or the latest quality attempt was for another batch. Use the same widgets as `03_quality`, or rerun it for this batch |
+| `BLOCKED` on `SNAPSHOT_ALIGNMENT` | Read its `detail`: a missing, unfinished, partial, empty or delayed delivery, or rows from another batch. Deliver a complete batch (T5 → T6 → T7 → T8); never edit Silver by hand |
+| `BLOCKED` on `ONE_CURRENT_RECORD` | A Silver table has repeated `document_id` values, which 02_silver prevents; investigate with the 6.16 queries |
+| Any `BLOCKED` attempt | The reasons are recorded; fix the cause, then run `04_reconcile` again (new `run_id`). The blocked attempt stays as evidence |
+| `... findings stored ..., ... expected` or a `FAILED` event | The write did not complete. Rerun with `run_id` empty; readers ignore attempts without `COMPLETED` |
+| `TypeError: field ...: ... can not accept ...` | A value has the wrong Python type for its column; report the message as a defect (the T8 lesson, 7.17). Not observed in the live runs |
+| More findings than expected after a replay | Not an error: each attempt stores its own findings. Filter on the latest `COMPLETED` `run_id` (8.14), never count across attempts |
+| A `MISSING_RMS` the source team says was sent | Check `quarantine_records` for the batch: a rejected registration is reported as `QUARANTINED_RMS` only when its payload carries the `document_id`; a row without one cannot be matched |
 | The notebook stopped before the write | Nothing was recorded; rerun. Reads have no side effects |
