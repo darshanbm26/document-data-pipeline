@@ -9,6 +9,42 @@ No versions have been released yet.
 
 ### Added
 
+- Data quality checks and quality gates (T8). Implemented, tested locally without
+  Spark, and verified on Databricks by the owner (see Changed):
+  - **`notebooks/03_quality.py`:** a Databricks notebook source. It runs preflight, an
+    engine self-check on a synthetic probe state, gathers the evidence, evaluates every
+    rule, records the results, and raises `QualityGateFailed` when a blocking rule fails
+    or lacks evidence, so no dependent step runs. It uses the notebook's `spark` session
+    and the same widgets as `02_silver`.
+  - **`notebooks/quality_support.py`:** pure Python, no Spark. It holds the rule
+    catalogue, the two section 19 thresholds, the selection of the evaluated Silver run
+    (the namespace's latest run must be a completed run of the batch; earlier attempts
+    are never summed), `evaluate`, preflight, and a reference measurement engine.
+  - **`notebooks/quality_spark.py`:** the same measurements with native PySpark
+    aggregations, joins and one window, reusing the T7 Spark store for reads and table
+    checks. It writes results with an insert-only `MERGE`.
+  - **Rules:** schema contract, upstream evidence, source-to-Silver counts, empty
+    snapshots, row accounting, the 5 % rejection threshold (exactly 5 % passes), state
+    row count, collapsed duplicates, quarantine accounting, rejected rows by reason
+    group, required fields, primary and secondary key uniqueness, allowed values, value
+    ranges, references, owner-flag consistency, missing, invalid and inactive owners,
+    owner completeness (below 98 % flagged for review), version gaps, latest-version
+    flags and the `QUALITY_GATE`. `BLOCKING` and `WARNING` severities are kept apart;
+    missing evidence is `NOT_EVALUATED`, never a pass; out-of-mode datasets are
+    `SKIPPED`. Reconciliation rules stay in T9.
+  - **`audit.data_quality_results`:** one row per quality attempt, dataset and rule with
+    the evaluated Silver run, batch, profile, variant, mode, namespace, reporting date,
+    status, severity, evaluated and failed counts, measured value, threshold, sample keys
+    and detail. Earlier attempts are preserved.
+  - **`tests/unit/test_quality_support.py`:** 57 local tests, with no Spark needed. They
+    cover the demo, clean full and faulty full fixtures through the real chain, every
+    rule family, the 5 % and 98 % boundaries, empty and zero-change feeds, warning versus
+    blocking, missing evidence, failed and unfinished Silver runs, replay without double
+    counting, profile isolation, schema drift and preflight failures.
+  - **`docs/runbook.md` section 7:** purpose, rule catalogue, severities, thresholds,
+    audit design, import, widget values, run order, expected results, suggested
+    verification SQL, limitations and troubleshooting.
+
 - Databricks Silver layer (T7). Implemented, tested locally, and verified on Databricks
   by the repository owner (see Changed):
   - **`notebooks/02_silver.py`:** a Databricks notebook source. It reads one Bronze batch,
@@ -307,6 +343,47 @@ No versions have been released yet.
 
 ### Changed
 
+- Recorded the owner's Databricks verification of T8 (Free Edition, serverless notebook
+  compute, Serverless Starter SQL Warehouse, catalog `workspace`, reporting date
+  2026-12-30). The owner executed it; this entry only documents it:
+  - **Failed first attempt, resolved:** the first demo attempt failed while creating
+    `audit.data_quality_results` (`KeyError: 'double'`, see Fixed). After the corrected
+    `quality_spark.py` and `quality_support.py` were re-imported, later runs confirmed
+    table creation, DOUBLE measurements, the insert-only `MERGE`, the stored-row check
+    and replay history.
+  - **Demo (`demo-live-001` → `workspace.silver`, Silver run
+    `22df31f33ddc437a84a7974bac5c6b3d`):** quality runs
+    `c5da749debb54855a04538ee83e4eea8` and `c06b11302ce04c47b6ae059038ba6a6e`, each 126
+    rows (63 PASS, 3 WARN, 60 SKIPPED, 0 FAIL, 0 NOT_EVALUATED), 37 blocking checks
+    evaluated, none failed, gate PASS. Warnings: DOC001 inactive owner, DOC003 missing
+    owner, owner completeness 0.75 against 0.98. 252 audit rows.
+  - **Full (`small-faulty-live-001` → `workspace.silver_small`, Silver run
+    `0fc074fed978471e8ab0cf954fbae4a2`):** quality runs
+    `6c2f727888d749678c0ef53fc3682e8a` and `994cd87615b14cefbc19cf3958ce505c`, each 126
+    rows (120 PASS, 5 WARN, 1 SKIPPED, 0 FAIL, 0 NOT_EVALUATED), 72 blocking checks
+    evaluated, none failed, gate PASS. Warnings: DOC000005 inactive owner, DOC000006
+    missing owner, VER0000005 version gap, REC000007 invalid dates, one collapsed
+    duplicate activity. Owner completeness 0.999 and records rejection 0.001 pass; the
+    other datasets had no rejected rows. 252 audit rows.
+  - **Final SQL checks:** Delta table; four attempts and four passed gates; 504 rows; no
+    duplicate `(run_id, dataset, rule_code)`; no `FAIL` or `NOT_EVALUATED`; original
+    attempts preserved, replays under new run IDs with identical outcomes.
+  - **Documentation:** `README.md` status, technology stack, medallion and data quality
+    status, the Data Quality Checks and Gates results, first-demo progress, roadmap (T8
+    verified; GitHub Actions run and merge pending) and closing paragraph.
+    `docs/runbook.md` section 7: status and labels, the owner-completeness
+    interpretation, why audit history grows on replay while Silver does not, the
+    verification SQL (totals, attempts per batch, replay consistency), observed results,
+    limitations and the resolved `KeyError` troubleshooting row.
+  - **Not verified live:** a failing gate, incremental feeds, the scale profile,
+    concurrent runs, downstream enforcement of the gate, reconciliation and Gold.
+
+- T7 merged through PR #12. `README.md`: status, technology stack, medallion layer
+  status, data quality status, repository structure, test counts, first-demo progress
+  and roadmap updated for T8 (implemented locally, Databricks verification pending),
+  plus a new Data Quality Checks and Gates section. `docs/runbook.md`: the scope lists
+  T8, section 6 records the T7 merge, and the T5 status line records its merge (PR #10).
+
 - T6 merged through PR #11. `README.md`: status, technology stack, medallion layer
   status, data quality status, repository structure, test counts, first-demo progress
   and roadmap updated for T7, plus a new Databricks Silver Layer section that explains
@@ -459,6 +536,20 @@ No versions have been released yet.
   verification are marked complete; GitHub CI and the merge remain pending (T2).
 
 ### Fixed
+
+- `notebooks/quality_spark.py` (T8): the first live `03_quality` run on Databricks
+  failed in the results write with `KeyError: 'double'`. `write_results` used the
+  `ensure_table` inherited from the T7 `SparkSilverStore`, whose schema builder uses the
+  Silver type map without `double`, while `data_quality_results` has two DOUBLE columns.
+  `SparkQualityStore` now creates its table with the T8 type map (same default writer
+  mode, never an overwrite); T6 and T7 code is unchanged. `quality_support.py` now
+  records `measured_value` as a Python `float`, because Spark's DOUBLE refuses `int`.
+  Nothing was written by the failed attempt. Added
+  `tests/unit/test_quality_spark_write.py` (7 tests): the real `quality_spark` write
+  path against a minimal pyspark stand-in that verifies value types, covering table
+  creation, an existing table, the insert-only `MERGE`, the stored-row check, replay
+  under a new run ID, history preservation and nullable doubles. Confirmed on
+  Databricks by the owner after the corrected modules were re-imported.
 
 - `test_version_for_missing_document_rejected` now accepts both MySQL foreign key errors
   for a missing parent row: 1452 (`ER_NO_REFERENCED_ROW_2`, detailed message) and 1216

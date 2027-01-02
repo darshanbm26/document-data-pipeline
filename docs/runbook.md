@@ -11,14 +11,17 @@ their real results recorded here.
 - the RMS mock API (T4)
 - source extraction into verified batches (T5, merged through PR #10)
 - the Databricks Bronze notebooks (T6, section 5, merged through PR #11)
-- the Databricks Silver notebook (T7, section 6; GitHub Actions run and merge pending)
+- the Databricks Silver notebook (T7, section 6, merged through PR #12)
+- the Databricks quality notebook (T8, section 7; verified on Databricks, GitHub Actions
+  run and merge pending)
 
 The T6 Bronze load has been run on Databricks by the repository owner for the demo batch
 and the full six-dataset small batch, including an identical replay of each (section
 5.13). The T7 Silver notebook has been run on Databricks by the repository owner for the
-same two batches, again with an identical replay of each (section 6.17). Quality gates
-(T8), reconciliation (T9), Gold (T10) and the rest of the pipeline have not been built;
-later layers will add their own sections.
+same two batches, again with an identical replay of each (section 6.17). The T8 quality
+notebook has been run on Databricks by the repository owner for both batches, with a
+replay of each (section 7.15). Reconciliation (T9), Gold (T10) and the rest of the pipeline have not
+been built; later layers will add their own sections.
 
 ## 1. DMS MySQL schema (T2)
 
@@ -885,7 +888,7 @@ What extraction does not do:
 - Implementation and local verification are complete.
 - The owner extracted and verified a live demo batch and a live faulty small batch on
   WSL (4.10).
-- GitHub Actions and the merge are pending.
+- Merged through PR #10.
 - No scale extraction and no Databricks step have been performed.
 
 ### 4.2 Source mapping
@@ -2113,7 +2116,7 @@ The owner ran `02_silver` for the demo batch `demo-live-001` and the full small 
 batch `small-faulty-live-001`: a first run and an identical replay of each, on Databricks
 Free Edition serverless notebook compute, with SQL checks in a Serverless Starter SQL
 Warehouse. The observed results (6.17) match the locally derived expected results
-(6.15) exactly. The GitHub Actions run and the merge are pending.
+(6.15) exactly. T7 was merged through pull request #12.
 
 Not observed on Databricks: recovery from an interrupted run, the scale profile, several
 batches of one scenario, and concurrent runs (6.18).
@@ -2884,3 +2887,544 @@ Both replays confirm idempotent Silver processing of an identical batch.
 | `Silver accounting FAILED` | Counts do not balance or a key would not be unique. Nothing was written; record the message |
 | The run stopped during the write | Rerun with the same widgets (6.10). Check `silver_runs` for the `FAILED` event. This path is designed but has not been exercised live; compare the stored counts with 6.15 afterwards |
 | A replay reports `updated > 0` | A value differs from the stored row: the Bronze batch changed (T6 should have refused it), the files imported into the workspace are older or newer than the ones that wrote the rows, or a dependency such as an employee's status changed. Compare the rows with the 6.16 queries before rerunning |
+
+## 7. Databricks data quality (T8)
+
+**Status: implemented, tested locally, and run on Databricks by the repository owner.**
+The owner ran `03_quality` for `demo-live-001` and `small-faulty-live-001`, a first
+attempt and a replay of each, on Databricks Free Edition serverless notebook compute,
+with SQL checks in a Serverless Starter SQL Warehouse. The first demo attempt failed
+while creating the audit table (`KeyError: 'double'`); after the fix, all four attempts
+succeeded and matched the locally derived expected results (7.13) exactly (7.15). The
+GitHub Actions run and the merge are pending.
+
+Not observed on Databricks: a failing gate, incremental feeds, the scale profile,
+concurrent runs and downstream enforcement of the gate (7.16).
+
+| Label | Meaning |
+|---|---|
+| **Local automated tests** | `pytest` on WSL: `tests/unit/test_quality_support.py` (reference engines) and `tests/unit/test_quality_spark_write.py` (write path with a pyspark stand-in); no Spark or Delta |
+| **Expected** | Derived locally from the reference engines and the live batches' extracted files, before the live runs |
+| **Owner-verified** | Run by the repository owner on Databricks; recorded in 7.15 |
+| **Suggested** | A query or step whose result has not been recorded |
+
+### 7.1 Purpose and boundaries
+
+`notebooks/03_quality.py` answers one question for one batch: is the Silver state that
+`02_silver` produced complete, consistent and within the section 19 gates? Architecture
+section 16 gives it "uniqueness, types, references and counts"; section 19 gives the
+gates and `audit.data_quality_results`. T8 acceptance (section 24): **known quality
+faults are detected and counts balance.**
+
+It reads, and never writes:
+
+- `<audit>.bronze_deliveries` and the Bronze rows of the batch (T6);
+- `<audit>.silver_runs`, the Silver tables and `quarantine_records` of the namespace (T7).
+
+It writes only `<audit>.data_quality_results`.
+
+Out of scope, by task:
+
+| Not in T8 | Task |
+|---|---|
+| `MISSING_RMS`, `MISSING_DMS`, `ARCHIVE_CONFLICT`, `VERSION_MISMATCH`, `INVALID_SEQUENCE`, records → documents references, `silver.reconciliation_results` | T9 |
+| Gold reports, including `data_quality_summary` | T10 |
+| Watermarks, real incremental feeds, late events | T11 |
+| `audit.ingestion_audit`, publication record, failure-recovery framework | T12 |
+
+Silver's transformations are not repeated: T8 only measures the state and the evidence
+Silver left behind, and checks that the Silver classifications (`owner_flag`,
+`is_latest_version`) still agree with the data.
+
+### 7.2 Files and the two engines
+
+| File | Import as | Role |
+|---|---|---|
+| `notebooks/03_quality.py` | Databricks notebook | Widgets, preflight, engine self-check, evaluation, write, gate |
+| `notebooks/quality_support.py` | Python workspace file | Rule catalogue, severities, thresholds, Silver-run selection, evaluation, preflight and a pure-Python measurement engine. No Spark; covered by local pytest |
+| `notebooks/quality_spark.py` | Python workspace file | The same measurements with DataFrame aggregations; evidence reads and the results `MERGE`. Databricks only |
+| `bronze_support.py`, `silver_support.py`, `silver_spark.py` | Python workspace files (already imported for T6 and T7) | Contracts, Silver column layout, the T7 Spark store; reused, not changed |
+
+Every rule is measured as counts: rows evaluated, rows failed and up to five sorted sample
+keys. `quality_support.measure_state` computes them from Python rows (the local tests);
+`quality_spark.measure_state` computes the same with Spark (aggregates, joins and one
+window; no UDFs, `toPandas` or row loops; only aggregates and samples are collected).
+Before any write, `03_quality` runs both on a synthetic probe state (T7's probe Silver
+state, edited so that every rule fails at least once) and stops if they differ. The
+decisions in `evaluate` are shared and covered by the local tests.
+
+### 7.3 Which Silver state is evaluated
+
+- The **latest Silver run of the namespace** (by its `STARTED` event) is selected. It must
+  be a run of the requested batch and have a `COMPLETED` `ALL` event. Otherwise the gate
+  is blocked (`SILVER_RUN_EVIDENCE FAIL`) with the reason: no run, the run `FAILED`, the
+  run never finished, or a later batch has already changed the state.
+- The accounting comes from that run's per-dataset `COMPLETED` events only. Earlier
+  attempts of the batch stay in `silver_runs` but are never summed, so a Silver replay is
+  not double counted.
+- The state rules run on the current Silver tables of the namespace. Quarantine rules
+  use only the quarantine rows whose `batch_id` is the requested batch.
+- **Isolation:** the widgets choose one namespace (`workspace.silver` for the demo,
+  `workspace.silver_small` for the small batch). A batch evaluated against the wrong
+  namespace finds no Silver run of its own and is blocked; a batch delivered under
+  another profile is refused by preflight. The audit table is shared; every row names
+  its namespace, batch, profile, variant and mode.
+
+### 7.4 Severities and statuses
+
+| Severity | Meaning | Statuses |
+|---|---|---|
+| `BLOCKING` | A failure, or missing evidence, fails the gate | `PASS`, `FAIL`, `NOT_EVALUATED`, `SKIPPED` |
+| `WARNING` | A finding for human review; never blocks; the rows stay accepted in Silver | `PASS`, `WARN`, `NOT_EVALUATED`, `SKIPPED` |
+
+- `SKIPPED`: the dataset is not part of the profile's mode (section 16), or the rule is
+  assigned to another task (records references, T9), or the threshold does not apply
+  (an empty source for the rejection threshold).
+- `NOT_EVALUATED`: the evidence the rule needs is missing (no Silver counts, no
+  delivery, a table that failed its schema check). It is never read as a pass. On a
+  blocking rule it fails the gate.
+
+### 7.5 Rule catalogue
+
+Per dataset of the mode (`ALL` marks batch-level rows):
+
+| Rule | Severity | Fails when |
+|---|---|---|
+| `SILVER_RUN_EVIDENCE` (`ALL`) | BLOCKING | 7.3 conditions not met |
+| `UPSTREAM_EVIDENCE` | BLOCKING | No `COMPLETED` Bronze delivery with one fingerprint, or no single `COMPLETED` Silver event with counts for the dataset |
+| `SCHEMA_CONTRACT` | BLOCKING | The Silver table is missing, not Delta, or its columns or types differ from the T7 layout |
+| `SOURCE_COUNT_MATCH` | BLOCKING | Manifest count, completed Bronze load count, Bronze rows of batch and file, and Silver `received` are not all equal (`failed` = largest difference) |
+| `EMPTY_SNAPSHOT` | BLOCKING | A required full snapshot has 0 rows. A zero-change incremental feed passes |
+| `ROW_ACCOUNTING` | BLOCKING | `received ≠ accepted + duplicate + superseded + rejected` |
+| `REJECTION_THRESHOLD` | BLOCKING | `rejected / received > 5 %` (threshold 0.05, `<=`); `SKIPPED` for an empty source |
+| `STATE_ROW_COUNT` | BLOCKING | Silver rows ≠ `inserted + updated + unchanged` of the evaluated run: rows appeared or vanished outside `02_silver` |
+| `DUPLICATES_COLLAPSED` | WARNING | Exact duplicate source rows were collapsed (`failed` = `duplicate`) |
+| `QUARANTINE_ACCOUNTING` | BLOCKING | Fewer quarantine rows for the batch than `rejected`, or a quarantine row without reason codes, with an unknown code or without its payload |
+| `REJECTED_MISSING_VALUES`, `REJECTED_INVALID_DATES`, `REJECTED_INVALID_TYPES`, `REJECTED_INVALID_STATUS`, `REJECTED_RULE_VIOLATIONS`, `REJECTED_CONFLICTS` | WARNING | Quarantined rows of the batch with a reason code of that group (every T7 reason code belongs to exactly one group); samples are business keys, or `row <position>` when the ID was missing |
+| `REQUIRED_FIELDS` | BLOCKING | A required field, derived column (`owner_flag`, `is_latest_version`), `warning_codes`, lineage column or `silver_run_id` is NULL |
+| `PRIMARY_KEY_UNIQUE` | BLOCKING | A key value occurs more than once, or is NULL |
+| `BUSINESS_KEY_UNIQUE` (versions, records) | BLOCKING | `(document_id, version_number)` or the records `document_id` occurs more than once |
+| `ALLOWED_VALUES` (departments, employees, documents) | BLOCKING | A status outside the section 18 list, or an `owner_flag` outside the four flags |
+| `VALID_RANGES` (employees, documents, versions, records) | BLOCKING | The T7 row rules fail on a stored row: nonpositive version or retention, negative size, exit before joining, expiry before creation, inverted retention dates |
+| `REFERENTIAL_INTEGRITY` | WARNING | A department head, department, document, document version, modifier or actor does not exist in Silver. `SKIPPED` for records (T9) |
+| `OWNER_FLAG_CONSISTENCY` | BLOCKING | A stored `owner_flag` differs from the flag recomputed from the current employees |
+| `OWNER_MISSING`, `OWNER_INVALID`, `OWNER_INACTIVE` | WARNING | Documents with that `owner_flag`, each counted separately |
+| `OWNER_COMPLETENESS` | WARNING | Fewer than 98 % of documents have a recorded, known owner (threshold 0.98, `>=`) |
+| `VERSION_GAPS` | WARNING | A version whose predecessor number is missing |
+| `LATEST_VERSION_FLAG` | BLOCKING | `is_latest_version` is not true exactly for the highest version of each document |
+| `QUALITY_GATE` (`ALL`) | BLOCKING | Any blocking rule above is `FAIL` or `NOT_EVALUATED`. `evaluated` = blocking rows checked, `failed` = blocking rows not passing |
+
+The only thresholds are the two of section 19; no other limit is applied.
+
+### 7.6 Thresholds, snapshots and owner completeness
+
+- **5 % rejection, per required nonempty source:** decided in integers,
+  `rejected × 100 ≤ received × 5`, so exactly 5 % passes and 5.1 % fails. `measured_value`
+  shows the ratio, rounded to six decimals.
+- **Empty snapshots:** every T5 batch is a full extract (section 4, "Start with full
+  loads"), so every delivery is a `FULL_SNAPSHOT` and an empty one blocks. The
+  zero-change incremental case (`INCREMENTAL`, 0 rows → `PASS`) is decided and tested
+  now, but no incremental delivery exists until T11. Section 19 also says not to compare
+  incremental input with the total table size: `STATE_ROW_COUNT` compares the table with
+  the run's own `inserted + updated + unchanged`, never with `received`.
+- **Owner completeness:** `complete = documents − MISSING_OWNER − INVALID_OWNER`, over all
+  current documents. An inactive owner is recorded and is a known employee, so the owner
+  counts as **present**; the document is still flagged separately by `OWNER_INACTIVE`.
+  Completeness asks "is an owner recorded and identifiable?"; `OWNER_INACTIVE` asks "is
+  that owner still employed?". On the demo, DOC001 (resigned owner) is complete but
+  inactive, and DOC003 (no owner) is incomplete, which gives 3 of 4 = 0.75. This split is a project interpretation: section
+  19 does not define completeness further. Below 98 % (`complete × 100 < documents × 98`)
+  gives `WARN`; exactly 98 % passes. It never blocks.
+
+### 7.7 Audit table design
+
+`<audit>.data_quality_results`, one row per quality attempt, dataset and rule:
+
+| Column | Type | Meaning |
+|---|---|---|
+| `run_id` | STRING | The quality attempt (new per run) |
+| `silver_run_id` | STRING | The evaluated Silver run; NULL when none qualified |
+| `batch_id`, `profile`, `variant`, `mode` | STRING | The batch and its identity from the delivery log |
+| `silver_namespace` | STRING | `catalog.silver_schema.prefix` evaluated |
+| `reporting_date` | DATE | Widget value, recorded for traceability (used from T10) |
+| `dataset` | STRING | A dataset, or `ALL` |
+| `rule_code`, `category`, `severity` | STRING | 7.5 |
+| `status` | STRING | 7.4 |
+| `evaluated`, `failed` | BIGINT | Rows (or items) checked and failing; NULL when `SKIPPED` or `NOT_EVALUATED` |
+| `measured_value`, `threshold`, `comparison` | DOUBLE, DOUBLE, STRING | For the two threshold rules |
+| `sample_keys` | ARRAY<STRING> | Up to five sorted failing keys |
+| `detail` | STRING | Counts or the reason, at most 500 characters; no secrets or paths |
+| `evaluated_utc` | TIMESTAMP | Attempt time; the same for every row of an attempt |
+
+- **Write:** the table is created with the writer's default mode if missing, then
+  changed only by one `MERGE ... WHEN NOT MATCHED THEN INSERT *` keyed on `(run_id,
+  dataset, rule_code)`. An attempt's rows arrive in one Delta commit of one table, so
+  they appear together or not at all. After the write the notebook checks that exactly
+  that many rows are stored for the attempt.
+- **Attempts and history:** each run of `03_quality` gets a new `run_id` (a reused one
+  is refused), so earlier attempts are never changed. To read the current verdict, take
+  the latest attempt per `(silver_namespace, batch_id)` (query in 7.14); never add up
+  rows across attempts.
+- **Why the audit history grows on replay while Silver does not:** Silver tables hold
+  business state, one current row per business key; `02_silver` merges by that key with
+  change detection, so an identical replay changes nothing. The quality table holds
+  evidence of each evaluation, keyed by the attempt's `run_id`; every attempt is a new
+  observation, so a replay adds a new set of rows and leaves the earlier attempt as it
+  was. 126 rows per attempt is expected; 252 rows for a batch after two attempts is
+  history, not duplication. Readers take the latest attempt, never the sum.
+- **Nothing else is written.** Bronze, Silver, the quarantine and both run logs are only
+  read. There is no transaction across tables, and none is needed: the only write is the
+  single results `MERGE`.
+
+### 7.8 The gate and dependent processing
+
+The notebook raises `QualityGateFailed` after recording the results when the gate fails,
+so a job stops and a person running the next notebook sees the failure. `04_reconcile`,
+`05_gold` and `06_publish` do not exist yet (T9 to T12); they must check the latest
+`QUALITY_GATE` row for their batch and namespace and refuse to run unless it is `PASS`.
+Warnings never raise.
+
+### 7.9 Required resources and permissions
+
+No new schema. In addition to sections 5.2 and 6.11:
+
+| Object | Privileges |
+|---|---|
+| `workspace.bronze` | `USE SCHEMA`, `SELECT` |
+| `workspace.silver`, `workspace.silver_small` | `USE SCHEMA`, `SELECT` |
+| `workspace.audit` | `USE SCHEMA`, `SELECT`, `CREATE TABLE`, `MODIFY` (creates and writes `data_quality_results`) |
+
+### 7.10 Import the notebook and modules
+
+Add three files to the workspace folder that already holds the T6 and T7 sources (manual
+workspace import; **owner-verified**, including the re-import of the two corrected modules
+described in 7.15):
+
+| File | Import as |
+|---|---|
+| `03_quality.py` | Databricks notebook |
+| `quality_support.py` | Python workspace **file** |
+| `quality_spark.py` | Python workspace **file** |
+
+`bronze_support.py`, `silver_support.py` and `silver_spark.py` must be in the same folder:
+the quality modules import them. Re-import after any repository change. Attach
+serverless compute.
+
+### 7.11 Widget values
+
+The same widgets and values as `02_silver` (6.13):
+
+```text
+# demo-live-001 -> evaluates workspace.silver
+catalog         workspace
+schema_mapping  {"bronze":"bronze","silver":"silver","audit":"audit"}
+profile         demo
+batch_id        demo-live-001
+reporting_date  2026-12-30
+table_prefix    (empty)
+run_id          (empty: a new ID is generated per attempt)
+
+# small-faulty-live-001 -> evaluates workspace.silver_small
+catalog         workspace
+schema_mapping  {"bronze":"bronze","silver":"silver_small","audit":"audit"}
+profile         small
+batch_id        small-faulty-live-001
+reporting_date  2026-12-30
+table_prefix    (empty)
+run_id          (empty)
+```
+
+### 7.12 Run order
+
+1. Import the files (7.10). No `02_silver` rerun is needed: the T7 runs recorded in 6.17
+   are the latest Silver runs of both namespaces.
+2. **Demo, first attempt:** open `03_quality`, run the first cells to create the
+   widgets, enter the demo values, then **Run all**. Check: preflight without FAIL, the
+   engine self-check passes, the printed results match 7.13, the gate passes.
+3. **Demo, replay:** **Run all** again with the same values (`run_id` empty). Expect the
+   same outcomes under a new `run_id`; the first attempt's rows stay unchanged.
+4. **Full, first attempt and replay:** the same with the small values.
+5. Run the 7.14 queries and record everything in 7.15.
+
+### 7.13 Expected results
+
+Derived locally, before the live runs: the live batches' extracted files went through
+the T6 reader, the T7 Silver reference and the T8 evaluation, first run and replay. The
+owner-verified results in 7.15 match every figure below.
+
+| Batch → namespace | Silver run evaluated | Rows | PASS | WARN | FAIL | NOT_EVALUATED | SKIPPED | Gate |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `demo-live-001` → `workspace.silver` | `22df31f33ddc437a84a7974bac5c6b3d` (the T7 replay) | 126 | 63 | 3 | 0 | 0 | 60 | PASS (evaluated 37 blocking rows, failed 0) |
+| `small-faulty-live-001` → `workspace.silver_small` | `0fc074fed978471e8ab0cf954fbae4a2` (the T7 replay) | 126 | 120 | 5 | 0 | 0 | 1 | PASS (evaluated 72 blocking rows, failed 0) |
+
+Demo warnings (all `documents`):
+
+| Rule | evaluated | failed | measured | sample_keys |
+|---|---:|---:|---:|---|
+| `OWNER_INACTIVE` | 4 | 1 | | `[DOC001]` |
+| `OWNER_MISSING` | 4 | 1 | | `[DOC003]` |
+| `OWNER_COMPLETENESS` | 4 | 1 | 0.75 | `[DOC003]` |
+
+The demo's 60 `SKIPPED` rows are every rule of `document_versions`, `records` and
+`document_activities` (section 16). Owner completeness is 3 of 4 = 75 %, below 98 %,
+so it is flagged for review; the two exceptions stay accepted, and the gate passes.
+
+Full warnings (the known faults of the fault manifest):
+
+| Dataset | Rule | evaluated | failed | sample_keys |
+|---|---|---:|---:|---|
+| documents | `OWNER_INACTIVE` | 1,000 | 1 | `[DOC000005]` |
+| documents | `OWNER_MISSING` | 1,000 | 1 | `[DOC000006]` |
+| document_versions | `VERSION_GAPS` | 2,499 | 1 | `[VER0000005]` |
+| records | `REJECTED_INVALID_DATES` | 1,000 | 1 | `[REC000007]` |
+| document_activities | `DUPLICATES_COLLAPSED` | 5,001 | 1 | `[]` (duplicates are not stored) |
+
+Other full results: `REJECTION_THRESHOLD` passes everywhere (records 1 of 1,000 =
+0.001); `OWNER_COMPLETENESS` passes at 999 of 1,000 = 0.999; `QUARANTINE_ACCOUNTING`
+passes for records (1 rejected, 1 quarantined); every `ROW_ACCOUNTING`,
+`SOURCE_COUNT_MATCH` and `STATE_ROW_COUNT` passes; the one `SKIPPED` row is records
+`REFERENTIAL_INTEGRITY` (the orphan REC001001 is T9). The missing registration of
+DOC000010 and the archive conflict on DOC000014 are reconciliation faults (T9) and
+produce no T8 finding.
+
+Replay of either batch: 126 new rows with the same `status`, `evaluated`, `failed` and
+`sample_keys` under a new `run_id`; the earlier attempt's 126 rows are unchanged, so the
+table holds 252 rows for the batch after two attempts.
+
+### 7.14 Verification SQL
+
+Read-only queries for the SQL Editor. The owner's final checks (7.15) cover the table
+format, the attempts and gates, the row totals, key uniqueness and the absence of `FAIL`
+and `NOT_EVALUATED`; the queries below reproduce them. The independent cross-checks at
+the end were not part of the recorded evidence and are *suggested*.
+
+```sql
+-- The results table exists and is Delta.
+SHOW TABLES IN workspace.audit;               -- includes data_quality_results
+DESCRIBE DETAIL workspace.audit.data_quality_results;
+
+-- Every attempt: its gate, batch, namespace and evaluated Silver run.
+SELECT silver_namespace, batch_id, run_id, silver_run_id, status, evaluated, failed,
+       detail, evaluated_utc
+FROM workspace.audit.data_quality_results
+WHERE rule_code = 'QUALITY_GATE'
+ORDER BY evaluated_utc;
+
+-- Status counts per attempt (expected 7.13: 126 rows each).
+SELECT batch_id, run_id, COUNT(*) AS result_rows,
+       COUNT_IF(status = 'PASS') AS pass, COUNT_IF(status = 'WARN') AS warn,
+       COUNT_IF(status = 'FAIL') AS fail, COUNT_IF(status = 'NOT_EVALUATED') AS not_evaluated,
+       COUNT_IF(status = 'SKIPPED') AS skipped
+FROM workspace.audit.data_quality_results
+GROUP BY batch_id, run_id
+ORDER BY batch_id, MIN(evaluated_utc);
+
+-- The current verdict: the latest attempt per namespace and batch, findings only.
+WITH latest AS (
+  SELECT silver_namespace, batch_id, MAX_BY(run_id, evaluated_utc) AS run_id
+  FROM workspace.audit.data_quality_results
+  GROUP BY silver_namespace, batch_id
+)
+SELECT r.silver_namespace, r.batch_id, r.dataset, r.rule_code, r.severity, r.status,
+       r.evaluated, r.failed, r.measured_value, r.threshold, r.sample_keys
+FROM workspace.audit.data_quality_results AS r
+JOIN latest AS l USING (silver_namespace, batch_id, run_id)
+WHERE r.status NOT IN ('PASS', 'SKIPPED')
+ORDER BY r.silver_namespace, r.dataset, r.rule_code;
+
+-- Totals across attempts (expected after two attempts per batch: 4 attempts, 504 rows,
+-- 4 passed gates, 0 FAIL, 0 NOT_EVALUATED).
+SELECT COUNT(DISTINCT run_id) AS attempts, COUNT(*) AS result_rows,
+       COUNT_IF(rule_code = 'QUALITY_GATE' AND status = 'PASS') AS passed_gates,
+       COUNT_IF(status = 'FAIL') AS fail, COUNT_IF(status = 'NOT_EVALUATED') AS not_evaluated
+FROM workspace.audit.data_quality_results;
+
+SELECT batch_id, silver_namespace, COUNT(DISTINCT run_id) AS attempts, COUNT(*) AS result_rows
+FROM workspace.audit.data_quality_results
+GROUP BY batch_id, silver_namespace ORDER BY batch_id;
+
+-- Replays reproduce the first attempt: outcomes that differ between attempts of a
+-- batch (expect no rows).
+SELECT batch_id, dataset, rule_code,
+       COUNT(DISTINCT CONCAT_WS('|', status, CAST(evaluated AS STRING), CAST(failed AS STRING),
+                                ARRAY_JOIN(sample_keys, ','))) AS distinct_outcomes
+FROM workspace.audit.data_quality_results
+GROUP BY batch_id, dataset, rule_code
+HAVING COUNT(DISTINCT CONCAT_WS('|', status, CAST(evaluated AS STRING), CAST(failed AS STRING),
+                                ARRAY_JOIN(sample_keys, ','))) > 1;
+
+-- One row per attempt, dataset and rule (expect no rows).
+SELECT run_id, dataset, rule_code, COUNT(*) AS n
+FROM workspace.audit.data_quality_results
+GROUP BY run_id, dataset, rule_code
+HAVING COUNT(*) > 1;
+
+-- Threshold rows of the latest attempts.
+SELECT batch_id, dataset, rule_code, status, evaluated, failed, measured_value,
+       threshold, comparison
+FROM workspace.audit.data_quality_results
+WHERE rule_code IN ('REJECTION_THRESHOLD', 'OWNER_COMPLETENESS') AND status <> 'SKIPPED'
+ORDER BY evaluated_utc DESC, batch_id, dataset;
+```
+
+Independent cross-checks (*suggested*; computed from T7 tables, not from T8 results):
+
+```sql
+-- Accounting of the evaluated Silver run: balanced, and the 5 % decision in integers.
+SELECT dataset, received, accepted, duplicate, superseded, rejected,
+       received = accepted + duplicate + superseded + rejected AS balanced,
+       rejected * 100 <= received * 5 AS within_rejection_limit
+FROM workspace.audit.silver_runs
+WHERE run_id = '0fc074fed978471e8ab0cf954fbae4a2' AND dataset <> 'ALL'
+ORDER BY dataset;
+
+-- Owner completeness: 999 of 1000 (small), 3 of 4 (demo).
+SELECT 'small' AS scenario, COUNT(*) AS documents,
+       COUNT_IF(owner_flag NOT IN ('MISSING_OWNER', 'INVALID_OWNER')) AS complete
+FROM workspace.silver_small.documents
+UNION ALL
+SELECT 'demo', COUNT(*), COUNT_IF(owner_flag NOT IN ('MISSING_OWNER', 'INVALID_OWNER'))
+FROM workspace.silver.documents;
+
+-- Version gaps recomputed: VER0000005 only.
+SELECT v.version_id, v.document_id, v.version_number
+FROM workspace.silver_small.document_versions AS v
+LEFT ANTI JOIN workspace.silver_small.document_versions AS p
+  ON p.document_id = v.document_id AND p.version_number = v.version_number - 1
+WHERE v.version_number > 1;
+
+-- Quarantined rows of the batch by reason: REC000007 with INVALID_DATE.
+SELECT dataset, business_key, reason_codes
+FROM workspace.silver_small.quarantine_records
+WHERE batch_id = 'small-faulty-live-001';
+
+-- 03_quality wrote nothing to Silver or Bronze: no new commits after the T7 runs.
+DESCRIBE HISTORY workspace.silver_small.documents;
+DESCRIBE HISTORY workspace.bronze.documents;
+```
+
+### 7.15 Observed results
+
+**Owner-verified.** The repository owner ran these on Databricks and reported the
+results below. This document only records them.
+
+| Item | Value |
+|---|---|
+| Workspace | Databricks Free Edition |
+| Compute | Serverless notebook compute; SQL checks in a Serverless Starter SQL Warehouse |
+| Catalog | `workspace` |
+| Notebook | `03_quality`, with `quality_support.py` and `quality_spark.py` imported by hand next to the T6 and T7 sources |
+| Audit table | `workspace.audit.data_quality_results`, Delta format confirmed |
+| `reporting_date` | `2026-12-30` |
+
+#### Failed first attempt and its resolution
+
+The first demo attempt passed preflight and the engine self-check and evaluated the
+batch as expected (37 blocking rules, none failed; three warnings; `QUALITY_GATE`
+PASS). The write cell, "Record the results (insert only)", then raised
+`KeyError: 'double'`, and the gate cell did not run.
+
+- **Cause:** `write_results` used the `ensure_table` inherited from the T7 Silver store,
+  whose schema builder uses the Silver type map, which has no `double`;
+  `data_quality_results` has two DOUBLE columns (`measured_value`, `threshold`).
+- **Effect:** the error was raised while the empty schema was built, before any table
+  or row was created, so nothing was written and no cleanup was needed.
+- **Fix:** `SparkQualityStore` creates its table with the T8 type map, and
+  `measured_value` is always a Python `float`. T6 and T7 code is unchanged. Local
+  regression tests: `tests/unit/test_quality_spark_write.py`.
+- **Resolution:** the corrected `quality_spark.py` and `quality_support.py` were
+  re-imported. The following live attempts confirmed audit-table creation, numeric
+  (DOUBLE) measurements, the insert-only `MERGE`, the stored-row check and replay
+  history.
+
+#### Successful attempts
+
+| Batch → namespace | Silver run evaluated | Quality run | Attempt |
+|---|---|---|---|
+| `demo-live-001` → `workspace.silver` | `22df31f33ddc437a84a7974bac5c6b3d` | `c5da749debb54855a04538ee83e4eea8` | First |
+| `demo-live-001` → `workspace.silver` | `22df31f33ddc437a84a7974bac5c6b3d` | `c06b11302ce04c47b6ae059038ba6a6e` | Replay |
+| `small-faulty-live-001` → `workspace.silver_small` | `0fc074fed978471e8ab0cf954fbae4a2` | `6c2f727888d749678c0ef53fc3682e8a` | First |
+| `small-faulty-live-001` → `workspace.silver_small` | `0fc074fed978471e8ab0cf954fbae4a2` | `994cd87615b14cefbc19cf3958ce505c` | Replay |
+
+Each attempt, identical for the first run and the replay of a batch:
+
+| Batch | Result rows | PASS | WARN | SKIPPED | FAIL | NOT_EVALUATED | Blocking checks evaluated | Blocking failures | Gate |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `demo-live-001` | 126 | 63 | 3 | 60 | 0 | 0 | 37 | 0 | PASS |
+| `small-faulty-live-001` | 126 | 120 | 5 | 1 | 0 | 0 | 72 | 0 | PASS |
+
+Demo warnings (`documents`):
+
+| Rule | Finding |
+|---|---|
+| `OWNER_INACTIVE` | DOC001 |
+| `OWNER_MISSING` | DOC003 |
+| `OWNER_COMPLETENESS` | 0.75 against 0.98 (flagged for review) |
+
+Full warnings:
+
+| Dataset | Rule | Finding |
+|---|---|---|
+| documents | `OWNER_INACTIVE` | DOC000005 |
+| documents | `OWNER_MISSING` | DOC000006 |
+| document_versions | `VERSION_GAPS` | VER0000005 |
+| records | `REJECTED_INVALID_DATES` | REC000007 |
+| document_activities | `DUPLICATES_COLLAPSED` | one activity |
+
+Full thresholds: owner completeness 0.999 against 0.98, `PASS`; records rejection rate
+0.001 against 0.05, `PASS`; the other required datasets had zero rejected rows.
+
+Audit rows: 252 for the demo batch and 252 for the full batch (two attempts of 126).
+
+#### Final SQL verification
+
+- `workspace.audit.data_quality_results` is a Delta table.
+- Four successful quality attempts, four passed quality gates, 504 result rows in total.
+- Zero duplicate `(run_id, dataset, rule_code)` combinations.
+- Zero `FAIL` and zero `NOT_EVALUATED` results.
+- The original attempts are preserved; each replay has a new `run_id` and identical
+  outcomes.
+
+Replays grew the audit history (126 new rows each) while the Silver business tables
+stayed unchanged: `03_quality` only reads Silver, and its own table records one set of
+results per attempt (7.7).
+
+### 7.16 Limitations and unverified scenarios
+
+| Scenario | Status |
+|---|---|
+| Rules, thresholds, gate, evidence selection, isolation, replay | Local automated tests (64 tests) and owner-verified on Databricks for the two live batches |
+| Spark measurements (`quality_spark.py`) | Owner-verified: the engine self-check passed and the live results matched the reference in all four attempts |
+| Results write path | Owner-verified after the fix: table creation, DOUBLE values, insert-only `MERGE`, stored-row check, replay history. Also covered locally by `test_quality_spark_write.py` |
+| Demo and full attempts and replays on Databricks | Owner-verified (7.15) |
+| A failing gate on live data | Not observed live: both live batches pass. Blocking failures, missing evidence and the threshold boundaries are covered by local tests only |
+| Rules that the live batches do not trigger (most blocking failures, `NOT_EVALUATED`, 5 % and 98 % boundaries) | Local tests and the probe self-check only |
+| Scale profile | Not run |
+| Incremental feeds | None exist (T11); the zero-change rule is tested locally only |
+| Evaluating an older batch after a newer one | Refused by design (7.3); quality follows the current state |
+| Concurrent `02_silver` and `03_quality` runs on one namespace | Not supported; no lock |
+| Dependent notebooks honouring the gate | They do not exist yet (T9–T12) |
+| Duplicate samples | Collapsed duplicates are not stored in Silver, so `DUPLICATES_COLLAPSED` has no sample keys |
+| Performance | Not measured. Serverless compute does not cache DataFrames, so each measurement re-reads its table; adequate for 9,610 rows |
+
+### 7.17 Troubleshooting and recovery
+
+| Symptom | Cause and fix |
+|---|---|
+| `ModuleNotFoundError: quality_support`, `silver_support` or `silver_spark` | Import all modules as files into the notebook's folder (7.10) |
+| `parameters FAIL` | Use the 7.11 values; `schema_mapping` needs `bronze`, `silver` and `audit` |
+| `schema.* FAIL` | A mapped schema is missing or not visible |
+| `audit.quality_table FAIL` | A `data_quality_results` table exists with other columns. Do not alter it; use another audit schema or `table_prefix` |
+| `audit.evidence FAIL` | `bronze_deliveries` or `silver_runs` exists with other columns; investigate before continuing |
+| `quality.run_id FAIL` | Leave `run_id` empty |
+| `bronze.batch_identity FAIL` | The `profile` widget does not match the batch |
+| `Engine self-check FAILED` | Spark and the reference disagree on the probe. Nothing was written; record the message and report it as a defect |
+| Gate FAIL on `SILVER_RUN_EVIDENCE` | Read its `detail`: run `02_silver` for the batch, rerun a failed or unfinished Silver run, or evaluate the batch the namespace now holds |
+| Gate FAIL on `UPSTREAM_EVIDENCE` | Run or rerun `01_bronze` and `02_silver` for the batch |
+| Gate FAIL on `SCHEMA_CONTRACT` or `STATE_ROW_COUNT` | A Silver table was changed outside `02_silver`. Do not edit it by hand; investigate with the 6.16 queries |
+| Gate FAIL on `REJECTION_THRESHOLD` | More than 5 % of a source was rejected. Inspect `quarantine_records` for the batch; the fix is at the source or in a new batch, never by editing Silver |
+| Any gate FAIL | The results are recorded; fix the cause, then run `03_quality` again (new `run_id`). The failed attempt stays in the table as evidence |
+| `KeyError: 'double'` in "Record the results" | **Observed in the first live demo attempt (7.15) and resolved.** The inherited T7 `ensure_table` built the schema without a `double` type. If it appears again, the workspace still holds the `quality_spark.py` from before the fix. Re-import `quality_spark.py` (and `quality_support.py`), detach and reattach or restart the Python process so the module is reloaded, then **Run all** with `run_id` empty. Nothing was written by the failed attempt |
+| `TypeError: field ...: double can not accept ...` | A result value has the wrong Python type for its column; report the message as a defect. Numeric results are never converted to strings |
+| `... result rows stored ..., ... expected` | The write did not store the attempt completely. Rerun with a new `run_id`; report the message |
+| The notebook stopped before the write | Nothing was recorded; rerun. Reads have no side effects |
