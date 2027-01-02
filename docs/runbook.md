@@ -4,9 +4,18 @@ How to set up, verify and recover each part of the pipeline, with the results ac
 observed. Architecture section 23 requires MySQL and Delta to be tested separately and
 their real results recorded here.
 
-**Current scope:** the local DMS MySQL schema (T2), the synthetic data generator (T3),
-the RMS mock API (T4) and source extraction into verified batches (T5). Later tasks (the
-Databricks layers) will add their own sections. Nothing in this runbook has been run on Databricks.
+**Current scope:**
+
+- the local DMS MySQL schema (T2)
+- the synthetic data generator (T3)
+- the RMS mock API (T4)
+- source extraction into verified batches (T5, merged through PR #10)
+- the Databricks Bronze notebooks (T6, section 5)
+
+The T6 Bronze load has been run on Databricks by the repository owner for the demo batch
+and the full six-dataset small batch, including an identical replay of each (section
+5.13). Silver, Gold and the rest of the pipeline have not been built yet; later layers
+will add their own sections.
 
 ## 1. DMS MySQL schema (T2)
 
@@ -1279,10 +1288,10 @@ and any Databricks step.
 | Demo batch from the demo fixture (fake MySQL) | 2 / 3 / 4 records, 4 files, verification passed |
 | Full batch from the small fixture (fake MySQL, in-process API) | Clean 10 / 100 / 1,000 / 2,500 / 1,000 / 5,000; faulty versions 2,499 and activities 5,001; verification passed |
 
-### 4.11 Manual transfer to Databricks (future operator step)
+### 4.11 Manual transfer to Databricks
 
-This is not implemented or performed yet. It is recorded here from architecture
-section 15 for the Bronze task:
+The step-by-step upload procedure is in [5.5](#55-upload-a-batch). In summary, from
+architecture section 15:
 
 1. Run `python -m ingestion verify --batch-id <batch_id>` and continue only if it
    passes.
@@ -1314,3 +1323,782 @@ Never expose the laptop's MySQL or API publicly; Databricks cannot reach WSL `lo
 | `documents returned no records` | The table is empty; load a fixture first (2.6) |
 | `Verification: FAILED` | A file was changed, removed or added after extraction. Extract again under a new batch ID |
 | A `.staging` folder remains after a crash or power loss | It belongs to an interrupted attempt and has no published batch. Delete `data/extracted/.staging/<batch_id>.<run_id>/` by hand after checking it is not in use |
+
+## 5. Databricks Bronze (T6)
+
+**Status: implemented, tested locally and verified on Databricks by the repository
+owner.** Both batches (`demo-live-001`, three datasets, and `small-faulty-live-001`, six
+datasets) passed preflight, loaded with counts equal to the manifest, and inserted zero
+rows on an identical replay. The owner's results are in 5.13; what is still unverified is
+in 5.14. The pull request, its GitHub Actions run and the merge are still to come.
+
+Three kinds of evidence appear in this section and are kept apart:
+
+| Label | Meaning |
+|---|---|
+| **Owner-verified on Databricks** | Run by the repository owner in the Databricks workspace; results recorded in 5.13 |
+| **Local automated tests** | `pytest` on WSL against temporary batches and an in-memory store; no Spark or Delta |
+| **Suggested** | A query or step provided for reproduction whose result has not been recorded |
+
+### 5.1 Purpose and boundaries
+
+- `notebooks/00_preflight.py` checks the Unity Catalog namespace, the volume and one
+  uploaded batch. It writes nothing.
+- `notebooks/01_bronze.py` runs the same checks again, then loads only the verified
+  files into one Delta table per dataset.
+- Both are Databricks notebook sources (`# Databricks notebook source`, `# COMMAND`
+  cells, Markdown cells). They use the notebook's existing `spark` and `dbutils` and
+  never create a Spark session.
+- Two plain Python modules sit beside them and are imported as workspace files:
+  - `notebooks/bronze_support.py`: batch contract, parameter validation, file preflight,
+    readers and row positions, replay decisions and the load sequence. No Spark, so it
+    is covered by local pytest.
+  - `notebooks/bronze_spark.py`: the Spark/Delta adapter (catalog checks, table
+    compatibility, appends). It is exercised only in Databricks.
+- The only input is a batch uploaded by hand. Databricks never connects to WSL, MySQL or
+  the RMS API. No DBFS mounts are used.
+- Out of scope: Silver cleaning, deduplication, reconciliation, ownership flags, Gold,
+  incremental loads and the audit framework (T7 onwards).
+
+### 5.2 Required resources (owner-created)
+
+The notebooks create **tables only**. They never create or change catalogs, schemas or
+volumes. The names below are examples; none is assumed by the code.
+
+| Resource | Example | Used for |
+|---|---|---|
+| Catalog | `workspace` | All objects |
+| Schema for role `bronze` | `workspace.bronze` | Six dataset tables |
+| Schema for role `audit` | `workspace.audit` | `bronze_deliveries` (delivery metadata) |
+| Volume | `workspace.landing.batches_volume` | Uploaded batches |
+| Permissions | `USE CATALOG`, `USE SCHEMA`, `CREATE TABLE`, `SELECT`, `MODIFY` on the two schemas; `READ VOLUME` on the volume | |
+
+If creating schemas is not allowed, map both roles to one authorized schema and set
+`table_prefix` (for example `ddp_`), so the tables are named `ddp_documents` and
+`ddp_bronze_deliveries` (architecture section 2). The prefixed layout has not been run
+on Databricks.
+
+**Environment used for the owner-verified run:**
+
+| Item | Value |
+|---|---|
+| Workspace | Databricks Free Edition |
+| Notebook compute | Serverless |
+| SQL verification | Databricks SQL Editor on a Serverless Starter SQL Warehouse, size 2X-Small |
+| Catalog | `workspace` |
+| Schemas created | `workspace.bronze`, `workspace.audit`, `workspace.landing` |
+| Volume | `workspace.landing.batches_volume` (managed Unity Catalog volume) |
+| Volume root | `/Volumes/workspace/landing/batches_volume/` |
+| Tables created by `01_bronze` | six `workspace.bronze.<dataset>` tables and `workspace.audit.bronze_deliveries` |
+
+### 5.3 Inspect and create the namespace (SQL editor or a notebook cell)
+
+Inspect first:
+
+```sql
+SHOW CATALOGS;
+SHOW SCHEMAS IN workspace;
+SHOW VOLUMES IN workspace.landing;
+SHOW TABLES IN workspace.bronze;
+```
+
+Create only what is missing, and only after confirming you are allowed to:
+
+```sql
+CREATE SCHEMA IF NOT EXISTS workspace.bronze;
+CREATE SCHEMA IF NOT EXISTS workspace.audit;
+CREATE SCHEMA IF NOT EXISTS workspace.landing;
+CREATE VOLUME IF NOT EXISTS workspace.landing.batches_volume;
+```
+
+If a statement fails with a permission error, copy the exact message into 5.13 before
+choosing another layout (architecture section 15).
+
+**Owner-verified:** the three schemas and the managed volume above were created in the
+`workspace` catalog. No permission error is recorded.
+
+### 5.4 Confirm volume access with a tiny file
+
+Architecture section 15 requires an access check with a tiny file before any batch is
+uploaded.
+
+1. In Catalog Explorer, open `workspace` > `landing` > `batches_volume`.
+2. Select **Upload to this volume** and upload a small text file, `access-check.txt`, to
+   the volume root (not inside `batches/`).
+3. In the SQL editor, list the volume and read the file back:
+
+   ```sql
+   LIST '/Volumes/workspace/landing/batches_volume/';
+
+   SELECT *
+   FROM read_files(
+     '/Volumes/workspace/landing/batches_volume/access-check.txt',
+     format => 'text'
+   );
+   ```
+
+**Owner-verified:** `LIST` found `access-check.txt` and `read_files` returned its
+contents, so both upload and read access were confirmed. The SQL above reproduces that
+check; the owner's exact statement text was not recorded.
+
+The check file may stay in the volume root or be deleted. It must never be placed inside
+a batch folder, where it would fail `batch.unexpected_entries`.
+
+### 5.5 Upload a batch
+
+1. On WSL, verify the batch again and continue only if it passes:
+
+   ```bash
+   .venv/bin/python -m ingestion verify --batch-id demo-live-001
+   ```
+
+2. In the volume, create the folder `batches`, then inside it the folder named exactly
+   as the batch ID: `batches/demo-live-001/`.
+3. Upload the **data files first**, unchanged, from `data/extracted/demo-live-001/`:
+   `departments.csv`, `employees.csv` and `documents.parquet` (full batches add
+   `document_versions.parquet`, `records.jsonl` and `document_activities.jsonl`).
+4. Upload `manifest.json` **last**, as a separate upload.
+5. Do not open or save the files in an editor on the way: a changed line ending
+   changes the SHA-256 and preflight will refuse the batch.
+6. Put nothing else in the batch folder. Extra files or subfolders fail the
+   `batch.unexpected_entries` check.
+
+Expected layout:
+
+```text
+/Volumes/workspace/landing/batches_volume/
+└── batches/
+    ├── demo-live-001/
+    │   ├── departments.csv
+    │   ├── employees.csv
+    │   ├── documents.parquet
+    │   └── manifest.json
+    └── small-faulty-live-001/
+        └── ... six data files, then manifest.json
+```
+
+Never expose laptop services (MySQL, Uvicorn) publicly to make the transfer automatic.
+
+**Owner-verified:** both batches were transferred by hand from `data/extracted/` on WSL
+through the Catalog Explorer upload. For each batch the data files were uploaded first
+and `manifest.json` separately and last:
+
+| Batch folder | Contents |
+|---|---|
+| `/Volumes/workspace/landing/batches_volume/batches/demo-live-001/` | 3 data files + `manifest.json` |
+| `/Volumes/workspace/landing/batches_volume/batches/small-faulty-live-001/` | 6 data files + `manifest.json` |
+
+### 5.6 Import the notebooks
+
+**Manual workspace import (the method used for the owner-verified run).**
+
+1. In the Databricks workspace, create one folder for the T6 sources.
+2. Import the four files from `notebooks/` into that same folder:
+
+   | File | Import as |
+   |---|---|
+   | `00_preflight.py` | Databricks notebook |
+   | `01_bronze.py` | Databricks notebook |
+   | `bronze_support.py` | Python workspace **file** (not a notebook) |
+   | `bronze_spark.py` | Python workspace **file** (not a notebook) |
+
+3. Open each notebook and attach serverless compute.
+
+Both notebooks import the modules with `import bronze_support` and `import bronze_spark`,
+which works because Databricks puts the notebook's own folder on the Python path. This is
+why all four files must sit in one folder and why the two modules must stay files.
+
+**Alternative, not verified: Git folder.** A Databricks Git folder checked out at the T6
+branch would hold the same four files under `notebooks/`. This route has not been run for
+T6. After any change to the repository sources, a manual import must be repeated by hand,
+because the imported copies do not update themselves.
+
+### 5.7 Parameters (widgets)
+
+Run the first cells once to create the widgets, then fill them in. Both notebooks take
+the same values. Every required value starts empty, so nothing is assumed.
+
+| Widget | demo-live-001 | small-faulty-live-001 | Rule |
+|---|---|---|---|
+| `catalog` | `workspace` | `workspace` | Letters, digits, `_` |
+| `schema_mapping` | `{"bronze": "bronze", "audit": "audit"}` | same | JSON with both roles |
+| `volume_root` | `/Volumes/workspace/landing/batches_volume` | same | `/Volumes/<catalog>/<schema>/<volume>`, no `dbfs:`, no `..` |
+| `profile` | `demo` | `small` | `demo`, `small` or `scale` |
+| `batch_id` | `demo-live-001` | `small-faulty-live-001` | Must equal the manifest and the folder |
+| `reporting_date` | `2026-12-30` | `2026-12-30` | `YYYY-MM-DD`; validated now, used from T7 |
+| `table_prefix` | empty | empty | Optional identifier |
+| `chunk_size` | `5000` | `5000` | 1–100000 rows sent to Spark at a time; empty also means 5000 |
+
+Exact values used in the owner-verified runs (the same values in both notebooks and in
+the replay):
+
+```text
+# demo-live-001 (demo profile, three datasets)
+catalog         workspace
+schema_mapping  {"bronze":"bronze","audit":"audit"}
+volume_root     /Volumes/workspace/landing/batches_volume
+profile         demo
+batch_id        demo-live-001
+reporting_date  2026-12-30
+table_prefix    (empty)
+chunk_size      5000
+
+# small-faulty-live-001 (small profile, faulty source variant, six datasets)
+catalog         workspace
+schema_mapping  {"bronze":"bronze","audit":"audit"}
+volume_root     /Volumes/workspace/landing/batches_volume
+profile         small
+batch_id        small-faulty-live-001
+reporting_date  2026-12-30
+table_prefix    (empty)
+chunk_size      5000
+```
+
+There is no `variant` widget: the faulty variant is recorded in the batch's manifest and
+is copied into `bronze_deliveries.variant`.
+
+### 5.8 Run 00_preflight
+
+Run all cells. The check table lists every check with PASS, FAIL or SKIPPED:
+
+| Order | Checks |
+|---|---|
+| 1 | `spark.session`, `parameters` |
+| 2 | `catalog.access`, `schema.bronze`, `schema.audit`, `volume.access` |
+| 3 | `batch.directory`, `manifest.present`, `manifest.json`, `manifest.keys`, `manifest.schema_version`, `manifest.identity`, `manifest.datasets`, `batch.unexpected_entries` |
+| 4 (per dataset) | `file.path` (unsafe names refused before any file access), `file.entry`, `file.exists`, `file.bytes`, `file.sha256` (original bytes, before parsing), `file.parse`, `file.count` |
+| 5 | `table.compatible` (each existing table and `bronze_deliveries`), `replay.decision` |
+
+**Expected for demo-live-001 on a new workspace** (matched by the owner-verified run,
+5.13):
+
+- Every check is PASS.
+- `document_versions`, `records` and `document_activities` show `file.checks SKIPPED`
+  ("not part of demo mode").
+- Verified counts: departments 2, employees 3, documents 4.
+- `replay.decision` is `LOAD` for the three datasets.
+
+For small-faulty-live-001 all six datasets are checked and receive `LOAD`.
+
+A FAIL anywhere makes the last cell raise `BronzeError`, so "Run all" and jobs stop.
+A failed step marks the steps that depend on it SKIPPED.
+
+### 5.9 Run 01_bronze (first run)
+
+Run all cells with the same widget values. The notebook:
+
+1. Runs every preflight check again and refuses to write if any fails.
+2. Stops before any write if any dataset would be `REJECT` or `INCONSISTENT`.
+3. Creates missing tables with the default writer mode (no explicit mode string), then
+   only appends. Existing tables must already have exactly the expected columns and be
+   Delta tables; otherwise nothing is written.
+4. Per dataset: saves a `STARTED` delivery event, appends rows in chunks, checks that the
+   file's SHA-256 is unchanged, validates the rows **of this batch and file**, then saves
+   `COMPLETED`.
+
+**Expected summary (first run, demo-live-001).** The notebook prints the columns
+`expected_manifest_count`, `actual_source_count`, `existing_batch_rows`,
+`newly_inserted_rows`, `final_batch_row_count`, `validation_status` and `replay_status`,
+shortened here. The owner-verified run matched this table (5.13).
+
+| dataset | expected | actual | existing | inserted | final | validation | replay |
+|---|---:|---:|---:|---:|---:|---|---|
+| departments | 2 | 2 | 0 | 2 | 2 | PASS | FIRST_LOAD |
+| employees | 3 | 3 | 0 | 3 | 3 | PASS | FIRST_LOAD |
+| documents | 4 | 4 | 0 | 4 | 4 | PASS | FIRST_LOAD |
+| document_versions | | | | | | SKIPPED | NOT_IN_MODE |
+| records | | | | | | SKIPPED | NOT_IN_MODE |
+| document_activities | | | | | | SKIPPED | NOT_IN_MODE |
+
+For small-faulty-live-001 all six are `FIRST_LOAD`, with 10 / 100 / 1,000 / 2,499 /
+1,000 / 5,001 rows (9,610 in total).
+
+### 5.10 Replay (run 01_bronze again)
+
+Run `01_bronze` again with identical values. **Expected:** every loaded dataset reports
+`REPLAY_SKIPPED`, `newly_inserted_rows` 0, and the final batch count unchanged. No new
+delivery events are written for skipped datasets, and by design no table commit either.
+
+**Owner-verified:** the replay behaved this way for both batches (5.13). The audit
+table held exactly 18 events afterwards (one `STARTED` and one `COMPLETED` per loaded
+dataset, 9 datasets), so the two replays added no delivery events. That no Delta commit
+was added was not checked separately (`DESCRIBE HISTORY` in 5.11 is a suggested check).
+
+The T6 acceptance criterion in architecture section 24, "Bronze counts match the manifest
+on first run and replay", was met on Databricks for the demo batch and for the full
+small batch.
+
+### 5.11 Verification SQL
+
+Run these in the Databricks SQL Editor or in a notebook `%sql` cell. They only read.
+Every Bronze check filters or groups on `_batch_id`, because the tables hold more than
+one delivery (both batches share them).
+
+Column types matter for the filters:
+
+- `documents` and `document_versions` keep their Parquet types (`current_version` and
+  `version_number` are `INT`, timestamps are `TIMESTAMP`).
+- `departments`, `employees`, `records` and `document_activities` hold every source field
+  as `STRING`. So `records.retention_end_date` is the text `'2027-02-30'`, and
+  `document_activities.details` is the nested object as compact JSON text.
+- `_source_row_position` is `BIGINT`. In `bronze_deliveries`, `loaded_row_count` is NULL
+  on `STARTED` events.
+
+**Which queries are owner-verified.** The owner's exact query text was not recorded.
+A query is marked **owner-verified** when 5.13 records the result of that check; the
+text below reproduces the check. Queries and result columns marked **suggested** have
+no recorded result. Their "expected" values come from the generator's expected-errors
+manifest or from the local extract, not from Databricks.
+
+#### a) Bronze and audit tables exist (owner-verified)
+
+```sql
+SHOW TABLES IN workspace.bronze;
+SHOW TABLES IN workspace.audit;
+```
+
+Expected: `departments`, `employees`, `documents`, `document_versions`, `records` and
+`document_activities` in `bronze`, and `bronze_deliveries` in `audit`.
+
+#### b) Rows per batch and dataset, with totals (owner-verified counts)
+
+```sql
+WITH bronze_rows AS (
+  SELECT 'departments' AS dataset, _batch_id FROM workspace.bronze.departments
+  UNION ALL SELECT 'employees', _batch_id FROM workspace.bronze.employees
+  UNION ALL SELECT 'documents', _batch_id FROM workspace.bronze.documents
+  UNION ALL SELECT 'document_versions', _batch_id FROM workspace.bronze.document_versions
+  UNION ALL SELECT 'records', _batch_id FROM workspace.bronze.records
+  UNION ALL SELECT 'document_activities', _batch_id FROM workspace.bronze.document_activities
+)
+SELECT COALESCE(_batch_id, 'ALL BATCHES') AS batch_id,
+       COALESCE(dataset, 'ALL DATASETS') AS dataset,
+       COUNT(*) AS bronze_rows
+FROM bronze_rows
+-- one row per batch and dataset, one total per batch, and one grand total
+GROUP BY GROUPING SETS ((_batch_id, dataset), (_batch_id), ())
+ORDER BY batch_id, dataset;
+```
+
+Expected: `demo-live-001` 9 rows (2 / 3 / 4), `small-faulty-live-001` 9,610 rows
+(10 / 100 / 1,000 / 2,499 / 1,000 / 5,001) and 9,619 in total. The demo rows still being
+there after the full load shows that a new batch only appends.
+
+#### c) Positions are complete for one batch and file (suggested)
+
+```sql
+SELECT _batch_id, _source_file, COUNT(*) AS batch_rows,
+       COUNT(DISTINCT _source_row_position) AS distinct_positions,
+       MIN(_source_row_position) AS first_position,
+       MAX(_source_row_position) AS last_position
+FROM workspace.bronze.document_activities
+WHERE _batch_id = 'small-faulty-live-001'
+GROUP BY _batch_id, _source_file;
+```
+
+Expected: `batch_rows = distinct_positions = last_position` = the manifest count
+(5,001 here) and `first_position = 1`. Change the table and batch to check the others.
+`01_bronze` runs the same check itself before it saves `COMPLETED`.
+
+#### d) Delivery history in the audit table (owner-verified)
+
+```sql
+SELECT batch_id, status, COUNT(*) AS events
+FROM workspace.audit.bronze_deliveries
+GROUP BY batch_id, status
+ORDER BY batch_id, status;
+```
+
+Expected: 3 `STARTED` and 3 `COMPLETED` for `demo-live-001`, 6 and 6 for
+`small-faulty-live-001`: 9 + 9 = 18 events. Replays add none.
+
+```sql
+SELECT batch_id, dataset, variant, manifest_row_count, loaded_row_count,
+       loaded_row_count = manifest_row_count AS counts_match,
+       bronze_attempt_id, event_utc
+FROM workspace.audit.bronze_deliveries
+WHERE status = 'COMPLETED'
+ORDER BY batch_id, dataset;
+```
+
+Expected: nine rows, `counts_match` true on each.
+
+#### e) Duplicate event preserved (owner-verified)
+
+```sql
+SELECT activity_id, COUNT(*) AS copies,
+       ARRAY_SORT(COLLECT_LIST(_source_row_position)) AS positions,
+       COUNT(DISTINCT _raw_payload) AS distinct_payloads
+FROM workspace.bronze.document_activities
+WHERE _batch_id = 'small-faulty-live-001'
+GROUP BY activity_id
+HAVING COUNT(*) > 1;
+```
+
+Expected: `ACT0000001` with 2 copies at two different positions (owner-verified).
+`distinct_payloads` is suggested; it should be 1, because the local extract holds two
+byte-identical lines.
+
+#### f) Invalid retention date preserved (owner-verified)
+
+```sql
+SELECT record_id, document_id, retention_end_date,
+       try_to_date(retention_end_date) AS parsed_if_valid
+FROM workspace.bronze.records
+WHERE _batch_id = 'small-faulty-live-001' AND document_id = 'DOC000007';
+```
+
+Expected: `retention_end_date = '2027-02-30'`, exactly as delivered (owner-verified).
+`parsed_if_valid` is suggested; it should be NULL because 30 February does not exist.
+Bronze never parses the value, so nothing fails or is dropped here.
+
+#### g) Missing registration (owner-verified)
+
+```sql
+SELECT d.document_id, d.document_status, COUNT(r.record_id) AS rms_registrations
+FROM workspace.bronze.documents AS d
+LEFT JOIN workspace.bronze.records AS r
+  ON r.document_id = d.document_id AND r._batch_id = d._batch_id
+WHERE d._batch_id = 'small-faulty-live-001' AND d.document_id = 'DOC000010'
+GROUP BY d.document_id, d.document_status;
+```
+
+Expected: `rms_registrations = 0`. To list every document of the batch without a
+registration (suggested), remove the `document_id` condition and add
+`HAVING COUNT(r.record_id) = 0`. The fault manifest expects DOC000010 only.
+
+#### h) RMS-only orphan, batch-scoped anti-join (owner-verified)
+
+```sql
+SELECT r.record_id, r.document_id
+FROM workspace.bronze.records AS r
+LEFT ANTI JOIN workspace.bronze.documents AS d
+  ON d.document_id = r.document_id AND d._batch_id = r._batch_id
+WHERE r._batch_id = 'small-faulty-live-001';
+```
+
+Expected: `REC001001` for `DOC001001` (owner-verified); the fault manifest expects no
+other row. The `_batch_id` condition in the join is essential. Without it, a document
+from a different delivery could hide an orphan or create a false match, because Bronze
+keeps every batch side by side.
+
+#### i) Archive conflict (owner-verified)
+
+```sql
+SELECT d.document_id, d.document_status AS dms_document_status,
+       r.record_id, r.archive_status AS rms_archive_status
+FROM workspace.bronze.documents AS d
+JOIN workspace.bronze.records AS r
+  ON r.document_id = d.document_id AND r._batch_id = d._batch_id
+WHERE d._batch_id = 'small-faulty-live-001'
+  AND ((d.document_status = 'ACTIVE' AND r.archive_status = 'ARCHIVED')
+    OR (d.document_status = 'ARCHIVED' AND r.archive_status = 'ACTIVE'));
+```
+
+Expected: `DOC000014` with DMS `ACTIVE` and RMS `ARCHIVED` (owner-verified). These are
+raw values: Bronze does not map status spellings yet, so this query is only a probe of
+the fixture and not the reconciliation rule.
+
+#### j) Version gap (owner-verified)
+
+```sql
+SELECT v.document_id, d.current_version,
+       COUNT(DISTINCT v.version_number) AS distinct_versions,
+       MAX(v.version_number) AS max_version,
+       ARRAY_SORT(COLLECT_SET(v.version_number)) AS versions
+FROM workspace.bronze.document_versions AS v
+JOIN workspace.bronze.documents AS d
+  ON d.document_id = v.document_id AND d._batch_id = v._batch_id
+WHERE v._batch_id = 'small-faulty-live-001'
+GROUP BY v.document_id, d.current_version
+HAVING COUNT(DISTINCT v.version_number) <> MAX(v.version_number);
+```
+
+Expected: `DOC000002` with 3 distinct versions and maximum version 4 (owner-verified).
+`versions = [1, 3, 4]` and `current_version = 4` are suggested values from the fault
+manifest, which removed version 2 only. The join adds one row per version, not more,
+because `documents` has one row per document in a batch.
+
+#### k) Original nested payload (owner-verified)
+
+```sql
+SELECT activity_id, _source_row_position, details,
+       get_json_object(_raw_payload, '$.details.new_status') AS new_status_from_raw,
+       _raw_payload
+FROM workspace.bronze.document_activities
+WHERE _batch_id = 'small-faulty-live-001' AND activity_id = 'ACT0000001'
+ORDER BY _source_row_position;
+```
+
+Expected: `_raw_payload` holds the original line with its nested
+`"details":{"previous_status":null,"new_status":"DRAFT","comments":"Document created"}`
+(owner-verified that the nested details were preserved). The `details` column and
+`new_status_from_raw` (`DRAFT`) are suggested; the values come from the local extract.
+
+#### l) Delta table details
+
+```sql
+DESCRIBE DETAIL workspace.bronze.documents;
+```
+
+Owner-verified for `workspace.bronze.documents` only: `format` is `delta`. Running it
+for the other five tables and `workspace.audit.bronze_deliveries` is suggested.
+
+```sql
+-- Suggested: a skipped replay should add no commit to the table history.
+DESCRIBE HISTORY workspace.bronze.documents;
+```
+
+#### m) Raw demo documents (suggested)
+
+```sql
+SELECT _source_row_position, document_id, department_id, owner_id, document_status,
+       created_date, _source_system, _source_file, _ingestion_timestamp
+FROM workspace.bronze.documents
+WHERE _batch_id = 'demo-live-001'
+ORDER BY _source_row_position;
+```
+
+Expected: DOC001 to DOC004, with DOC003 keeping its null `owner_id`.
+
+### 5.12 Design notes
+
+**Raw preservation.**
+
+| Format | Bronze columns | Notes |
+|---|---|---|
+| CSV | Every field as `STRING`, exactly as parsed | No type inference: leading zeroes, invalid dates (`2027-02-30`) and unknown categories stay. An empty field stays an empty string; Silver decides what it means. A quoted field spanning lines is one record. |
+| Parquet | Exported types: `TIMESTAMP` (UTC, microseconds), `DATE`, `INT`, `BIGINT`, `STRING` | The schema must equal the contract exactly; nulls stay null. |
+| JSON Lines | Each top-level field as `STRING` (strings as is, numbers and booleans in JSON spelling, nested `details` as compact JSON, JSON null as NULL) plus `_raw_payload`, the original line | Unexpected keys and the original JSON types survive in `_raw_payload`. |
+
+A malformed row (wrong field count, blank CSV line, non-object JSON line) fails preflight
+with its position; it is never dropped or padded.
+
+**Why Bronze keeps known faults.** The faulty small batch carries deliberate data quality
+faults, and Bronze stores every one of them unchanged. That is intentional:
+
+- **Data quality:** Silver can only detect and count a fault it can see. A Bronze layer
+  that "fixed" `2027-02-30` or dropped a duplicate would hide the very problems the
+  pipeline exists to report, and break `received = accepted + duplicate + superseded +
+  rejected`.
+- **Reconciliation:** missing registrations, orphans and archive conflicts are
+  disagreements between systems. Bronze keeps both sides' values as delivered, because
+  the pipeline reports disagreements and never decides them by editing a source.
+- **Traceability:** each row keeps its batch, source file and source row position, so a
+  Silver quarantine entry or a Gold figure can be traced back to one line of one
+  delivered file.
+- **Replay:** Bronze is the immutable record of what arrived. Silver and Gold can be
+  rebuilt from it at any time, with new rules, without extracting from the sources again.
+
+| Fault in `small-faulty-live-001` | Seen in Bronze (owner-verified) | Planned later handling (not built) |
+|---|---|---|
+| Duplicate event | `ACT0000001` twice, two distinct `_source_row_position` values | Silver collapses it and counts one duplicate (T7–T8) |
+| Invalid date | `DOC000007` record keeps `retention_end_date = 2027-02-30` | Silver rejects the record to quarantine (T7–T8) |
+| Missing registration | `DOC000010` has zero RMS records | Reconciliation reports `MISSING_RMS` (T9) |
+| RMS-only orphan | `DOC001001` exists only in RMS, as `REC001001` | Reconciliation reports `MISSING_DMS` (T9) |
+| Archive conflict | `DOC000014`: DMS `ACTIVE`, RMS `ARCHIVED` | Reconciliation reports `ARCHIVE_CONFLICT` (T9) |
+| Version gap | `DOC000002`: 3 distinct version numbers, maximum 4 | Silver flags the gap (T7–T9) |
+| Nested JSON | Original nested `details` kept in `_raw_payload` | Silver flattens to `previous_status`, `new_status`, `comments` (T7) |
+
+None of these faults is corrected, quarantined or flagged in T6.
+
+**Metadata columns:** `_batch_id`, `_source_system`, `_source_file` (the manifest file
+name), `_source_row_position` (BIGINT, from 1) and `_ingestion_timestamp` (one UTC value
+per notebook run).
+
+**Source row positions** are assigned by one sequential reader on the driver before
+rows reach Spark. No `monotonically_increasing_id()`, partition order or other
+non-deterministic numbering is used:
+
+| Format | Position | Why it is stable |
+|---|---|---|
+| CSV | Ordinal of the data record from Python's `csv` parser, header excluded | Same bytes give the same records; multiline quoted fields count once |
+| JSON Lines | Physical line number | One object per line; blank lines are rejected |
+| Parquet | Row ordinal over row groups in file order (PyArrow `iter_batches`) | Independent of the chunk size (tested with 1, 7 and 5,000) |
+
+**Memory and scalability limits.** Hashing and parsing stream the file (1 MiB blocks,
+one record or one Parquet batch at a time), and at most `chunk_size` rows are held
+before each append. Throughput is limited by one driver thread and one Delta commit
+per chunk. That is adequate for the demo and small batches (9,610 rows). The scale
+profile (about 955,000 rows) has not been measured; if it is too slow, a later task
+could write positions during extraction or use Spark's Parquet row index, with
+evidence (architecture section 23).
+
+**Replay and recovery.**
+
+- `bronze_deliveries` keeps append-only events per batch and dataset: the manifest
+  fingerprint (extraction run ID, profile, mode, variant, as-of time, file name, bytes,
+  SHA-256, row count), the status (`STARTED` or `COMPLETED`), the loaded count, a
+  per-run attempt ID and the event time.
+- Each dataset gets one decision, and all decisions are made before any write:
+
+| Saved state | Decision | Result |
+|---|---|---|
+| Nothing saved, no rows | `LOAD` | `FIRST_LOAD` |
+| Any saved field differs from the incoming manifest, or a saved dataset is missing from it | `REJECT` | Whole batch refused, nothing written |
+| `COMPLETED` and the persisted batch rows match | `SKIP` | `REPLAY_SKIPPED`, 0 inserted |
+| `COMPLETED` but the persisted rows differ | `INCONSISTENT` | Whole batch refused; investigate |
+| `STARTED` only, or rows without any event | `RECOVER` | Missing keys inserted, then `COMPLETED` |
+
+- Recovery appends only rows whose key `(_batch_id, _source_file, _source_row_position)`
+  is not already stored. An interruption therefore never creates duplicates.
+- Deliveries are never deduplicated by business ID. Another batch ID is a new delivery,
+  and earlier batches' rows are preserved.
+- Counts are always compared within the current batch and file, never against the whole
+  table.
+- The design assumes one loader runs at a time (architecture section 22).
+
+**Idempotency in practice.** A replay is decided from delivery metadata, not by comparing
+rows. On the owner-verified replays, each dataset found a saved `COMPLETED` event whose
+fingerprint (extraction run ID, file name, bytes, SHA-256, row count and the other
+manifest fields) equalled the incoming manifest, and whose batch rows still matched. So
+the decision was `SKIP`: zero rows inserted and no event written. The same batch can
+therefore be run any number of times without duplicating a row, while a *different*
+batch ID is always a new delivery that is appended beside the earlier ones.
+
+**Local test coverage** (`tests/unit/test_bronze_support.py`, no Spark):
+
+- contract parity with `ingestion/`
+- parameters and volume paths
+- every preflight failure type
+- positions and raw preservation
+- replay decisions
+- first run, replay, changed content, interruption and recovery, against an in-memory
+  store
+
+Spark/Delta behaviour is not covered by local tests. The owner-verified runs exercised
+table creation with the default writer mode, appends, `tableExists` and the
+existing-table compatibility check (`DESCRIBE DETAIL` and exact columns). The last was
+needed because the replays and the full-batch load found the tables already there, and
+`table.compatible` passed. The recovery anti-join runs only on a `RECOVER` decision, so it
+has not run on Databricks (5.14).
+
+### 5.13 Observed results
+
+**Owner-verified on Databricks.** Executed and checked by the repository owner; recorded
+here from the owner's evidence. Environment and parameters: 5.2 and 5.7. Runtime and
+serverless environment version were not recorded, so no timing figures are given.
+
+#### Setup
+
+| Step | Result |
+|---|---|
+| Schemas `workspace.bronze`, `workspace.audit`, `workspace.landing` | Created |
+| Managed volume `workspace.landing.batches_volume` | Created |
+| Volume access check (5.4) | `access-check.txt` uploaded; `LIST` found it; `read_files` returned its contents |
+| Batch transfer (5.5) | Manual upload from WSL; data files first, `manifest.json` last; demo 3 + 1 files, full 6 + 1 files |
+| Notebook import (5.6) | Manual workspace import: two notebooks and two Python workspace files in one folder |
+| Notebook execution | `00_preflight` and `01_bronze` ran successfully on serverless compute |
+
+#### demo-live-001 (demo profile, three datasets)
+
+`00_preflight`: passed.
+
+- All three required files were verified: sizes and SHA-256 checksums matched the
+  manifest.
+- The manifest row counts matched the independently counted rows.
+- `departments`, `employees` and `documents` received `LOAD`.
+- The other three datasets were skipped as not part of demo mode.
+
+`01_bronze`:
+
+| Dataset | First run: expected | Inserted | Final | Replay: existing | Inserted | Final |
+|---|---:|---:|---:|---:|---:|---:|
+| departments | 2 | 2 | 2 | 2 | 0 | 2 |
+| employees | 3 | 3 | 3 | 3 | 0 | 3 |
+| documents | 4 | 4 | 4 | 4 | 0 | 4 |
+| **Total** | **9** | **9** | **9** | **9** | **0** | **9** |
+
+- **First run:** each dataset returned `validation_status = PASS` and
+  `replay_status = FIRST_LOAD`.
+- **Identical replay:** each returned `PASS` and `REPLAY_SKIPPED`.
+
+#### small-faulty-live-001 (small profile, faulty variant, six datasets)
+
+`00_preflight`: all six datasets passed verification.
+
+- All six checksums matched the manifest.
+- The manifest row counts matched the independently counted rows.
+- All six datasets received `LOAD`.
+
+`01_bronze`:
+
+| Dataset | First run: expected | Inserted | Final | Replay: existing | Inserted | Final |
+|---|---:|---:|---:|---:|---:|---:|
+| departments | 10 | 10 | 10 | 10 | 0 | 10 |
+| employees | 100 | 100 | 100 | 100 | 0 | 100 |
+| documents | 1,000 | 1,000 | 1,000 | 1,000 | 0 | 1,000 |
+| document_versions | 2,499 | 2,499 | 2,499 | 2,499 | 0 | 2,499 |
+| records | 1,000 | 1,000 | 1,000 | 1,000 | 0 | 1,000 |
+| document_activities | 5,001 | 5,001 | 5,001 | 5,001 | 0 | 5,001 |
+| **Total** | **9,610** | **9,610** | **9,610** | **9,610** | **0** | **9,610** |
+
+- **First run:** each dataset returned `PASS` and `FIRST_LOAD`.
+- **Identical replay:** each returned `PASS` and `REPLAY_SKIPPED`.
+
+#### SQL verification (Databricks SQL Editor)
+
+| Check (5.11) | Result |
+|---|---|
+| a) Tables | Six Bronze tables: `workspace.bronze.departments`, `employees`, `documents`, `document_versions`, `records`, `document_activities`; audit table `workspace.audit.bronze_deliveries` |
+| b) Counts | `demo-live-001` 9, `small-faulty-live-001` 9,610, combined 9,619. The demo rows were intact after the full-batch load |
+| d) Audit | 9 `STARTED` and 9 `COMPLETED` events, 18 in total. `COMPLETED` loaded counts matched the manifest counts |
+| l) Delta | `DESCRIBE DETAIL workspace.bronze.documents` showed Delta format (this table only) |
+
+#### Intentional faults preserved in Bronze (small-faulty-live-001)
+
+| # | Check (5.11) | Observation |
+|---|---|---|
+| 1 | e) Duplicate event | `ACT0000001` occurred twice, with two distinct `_source_row_position` values |
+| 2 | f) Invalid date | `DOC000007`'s record kept the original `retention_end_date` `2027-02-30` |
+| 3 | g) Missing registration | `DOC000010` had zero RMS registrations |
+| 4 | h) RMS-only orphan | `DOC001001` was present in RMS records as `REC001001` |
+| 5 | i) Archive conflict | `DOC000014`: DMS `document_status = ACTIVE`, RMS `archive_status = ARCHIVED` |
+| 6 | j) Version gap | `DOC000002` had three distinct version numbers and maximum version number 4 |
+| 7 | k) Nested JSON | The original nested activity `details` were preserved in `_raw_payload` |
+
+These match the generator's expected-errors manifest for the small faulty profile. They
+are preserved, not corrected or quarantined; handling them is Silver, quality and
+reconciliation work (T7–T9, 5.12).
+
+### 5.14 Limitations and unverified scenarios
+
+| Scenario | Status |
+|---|---|
+| Demo and full small batch: preflight, first load, identical replay, SQL checks in 5.13 | **Owner-verified on Databricks** |
+| Interrupted load and recovery (`RECOVER` / `RECOVERED`, recovery anti-join) | Local automated tests only, simulated against an in-memory store. Not run on Databricks |
+| Changed content under an existing batch ID (`REJECTED_CHANGED`) | Local automated tests only. Not run on Databricks |
+| Rows of a completed batch changed outside the notebook (`INCONSISTENT`) | Local automated tests only. Not run on Databricks |
+| Preflight failure types (bad checksum, missing manifest, extra files, unsafe paths) | Local automated tests only |
+| Concurrent ingestion (two loaders at once) | Not supported or tested; the design assumes one loader at a time |
+| Scale profile (about 955,000 rows) in Bronze | Not run |
+| Performance and benchmarking | Not measured; no runtime was recorded for any run |
+| `table_prefix` layout, Git folder import, Databricks jobs | Not run |
+| `DESCRIBE DETAIL` on tables other than `bronze.documents`; `DESCRIBE HISTORY` after replay | Not recorded |
+| Automated transfer from WSL to the volume | Not implemented; transfer is manual by design |
+| Silver, data quality, reconciliation, Gold, publication (T7 onwards) | Not implemented |
+| End-to-end pipeline, including the section 9 first demo through Gold | Not complete. Only its Bronze part has run |
+| T6 pull request, GitHub Actions run for T6, merge | Pending |
+
+The `00_preflight` check table and the `01_bronze` summary were observed in the notebooks
+and are summarized above; their full printed output is not stored in the repository,
+because notebook output is never committed.
+
+### 5.15 Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `ModuleNotFoundError: No module named 'bronze_support'` | The notebook is not in the same folder as the two modules, or they were imported as notebooks. Import all four into one folder, the two modules as files (5.6) |
+| `parameters FAIL ... is required` | A widget is empty. Fill in all widgets (5.7) and rerun |
+| `schema.bronze FAIL ... not found or not visible` | Create the schema (5.3) or map the role to an authorized schema |
+| `catalog.access FAIL` or `volume.access FAIL PermissionError` | Missing `USE CATALOG` or `READ VOLUME`; record the message (5.13) |
+| `batch.directory FAIL` | The folder is not at `<volume_root>/batches/<batch_id>/`, or the name differs from the batch ID |
+| `manifest.present FAIL` | The manifest was not uploaded (upload it last) |
+| `batch.unexpected_entries FAIL` | Extra files or folders in the batch folder, e.g. the access-check file; remove them |
+| `file.bytes` or `file.sha256 FAIL` | The file changed during transfer or was edited. Upload the original again |
+| `manifest.identity FAIL ... profile does not match` | The `profile` widget does not match the manifest |
+| `table.compatible FAIL` | A table with that name exists with other columns or is not Delta. Do not alter it; choose another schema or `table_prefix` |
+| `REJECTED_CHANGED` | Different content was delivered under an existing batch ID. Extract a new batch with a new ID |
+| `INCONSISTENT` | Rows of a completed batch were changed or removed outside the notebook. Investigate before any rerun |
+| Spark error about message or relation size during an append | Lower `chunk_size`, e.g. to 1000 |
+| The run stopped mid-load | Rerun `01_bronze` with the same values. By design, datasets report `RECOVERED` and no row is duplicated. Covered by local tests only; not yet exercised on Databricks (5.14) |
