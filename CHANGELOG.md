@@ -9,6 +9,50 @@ No versions have been released yet.
 
 ### Added
 
+- Cross-system reconciliation (T9). Implemented, tested locally without Spark, and
+  verified on Databricks by the owner (see Changed):
+  - **`notebooks/04_reconcile.py`:** a Databricks notebook source with the same widgets
+    as `02_silver` and `03_quality`. It runs preflight, an engine self-check on a
+    synthetic probe state, the upstream checks, the comparison, and the writes; it
+    raises `ReconciliationBlocked` after recording a blocked attempt.
+  - **`notebooks/reconcile_support.py`:** pure Python, no Spark. It holds the rule
+    catalogue, the quality-gate and snapshot-alignment decisions, `evaluate`, preflight,
+    a reference engine and the probe state.
+  - **`notebooks/reconcile_spark.py`:** the same facts with native PySpark joins,
+    aggregations and one window, the read-only evidence store and two insert-only
+    `MERGE` writes. Missing tables are created with the T8 type map.
+  - **Preconditions (blocking):** `SILVER_RUN_EVIDENCE`; `QUALITY_GATE_EVIDENCE` (the
+    namespace's latest quality attempt passed for exactly the current Silver run, batch,
+    profile, variant, mode and reporting date; no fallback to an older attempt; stale
+    evidence blocks; warnings do not); `SNAPSHOT_ALIGNMENT` (complete, nonempty,
+    one-snapshot deliveries fully processed by Silver, every current row from the
+    batch); `ONE_CURRENT_RECORD`.
+  - **Findings (warnings for review):** `ARCHIVE_CONFLICT`, `MISSING_RMS` (optional for
+    `DRAFT` and `PENDING`), `QUARANTINED_RMS`, `MISSING_DMS`, `QUARANTINED_DMS`,
+    `VERSION_MISMATCH` and `INVALID_SEQUENCE` (per document and workflow, ordered by
+    timestamp then activity ID). Quarantined counterparts are read from the batch's
+    quarantine payloads and referenced, never changed. Demo mode skips every comparison.
+  - **`silver.reconciliation_results`:** one row per attempt, document and rule with the
+    Silver and quality runs used, both systems' values, version numbers, workflow and
+    activity IDs, the quarantined counterpart, severity, detail and detection time.
+  - **`audit.reconciliation_runs`:** `STARTED`, one outcome per rule, then `COMPLETED`,
+    `BLOCKED` or `FAILED`, so a completed attempt with zero findings is distinguishable
+    from one that never finished. Replays add a new attempt; history is kept.
+  - **`tests/unit/test_reconcile_support.py`:** 70 local tests: the demo, clean full and
+    faulty full fixtures through the real chain (the faulty findings match the injected
+    keys: DOC000010, DOC001001, DOC000014 and the quarantined DOC000007), every rule and
+    its compatible or optional cases, workflows and resubmissions, several issues per
+    document, missing, failed, stale and mismatched quality evidence, warnings that do
+    not block, delayed, empty and misaligned snapshots, repeated keys, isolation, replay,
+    run records and preflight.
+  - **`tests/unit/test_reconcile_spark_write.py`:** 8 tests of the real `reconcile_spark`
+    writes against the T8 pyspark stand-in: column types, table creation, existing
+    tables, insert-only `MERGE`, replay history, blocked attempts, empty findings and
+    value types.
+  - **`docs/runbook.md` section 8:** purpose, upstream gates, alignment, rules, output
+    tables and replay behaviour, permissions, import, widget values, run order, expected
+    results, suggested verification SQL, limitations and troubleshooting.
+
 - Data quality checks and quality gates (T8). Implemented, tested locally without
   Spark, and verified on Databricks by the owner (see Changed):
   - **`notebooks/03_quality.py`:** a Databricks notebook source. It runs preflight, an
@@ -342,6 +386,47 @@ No versions have been released yet.
   datasets, Spark artifacts, logs and operating system files.
 
 ### Changed
+
+- Recorded the owner's Databricks verification of T9 (Free Edition, serverless notebook
+  compute, Serverless SQL Warehouse, catalog `workspace`, reporting date 2026-12-30). The
+  owner executed it; this entry only documents it:
+  - **Demo (`demo-live-001` → `workspace.silver`, Silver run
+    `22df31f33ddc437a84a7974bac5c6b3d`, quality run
+    `c06b11302ce04c47b6ae059038ba6a6e`):** reconciliation runs
+    `c0ba7e4d00714c4b94dff81d21232d30` and `a53589c262d94465b9d78d864e3226f0`, both
+    `COMPLETED` with zero findings; Silver and quality evidence passed; nine rules
+    `SKIPPED` (demo mode).
+  - **Full (`small-faulty-live-001` → `workspace.silver_small`, Silver run
+    `0fc074fed978471e8ab0cf954fbae4a2`, quality run
+    `994cd87615b14cefbc19cf3958ce505c`):** reconciliation runs
+    `f6104076c7df4fcfb98fc8abd2730dc4` and `44b8f42a4e4f4b5f83141da8efd032a0`, both
+    `COMPLETED`. Preflight and the Spark engine self-check passed; all four
+    preconditions passed (alignment over four datasets, 1999 rows checked for one current
+    record). Findings per attempt: `ARCHIVE_CONFLICT` DOC000014 (REC000014),
+    `MISSING_DMS` DOC001001 (REC001001), `MISSING_RMS` DOC000010, `QUARANTINED_RMS`
+    DOC000007 (REC000007, `INVALID_DATE`). 998 archive comparisons with 105 compatible
+    EXPIRED/ARCHIVED, 848 documents requiring registration, 999 records, 1000 documents
+    without version mismatch (DOC000002's gap is not one), 983 decisions without an
+    invalid sequence, no quarantined DMS counterpart.
+  - **Final SQL checks:** four completed attempts, none blocked or failed; 52 run-log
+    rows; 0 demo findings and 8 stored full findings, each expected finding twice under
+    two distinct run IDs; no duplicate within an attempt; no incomplete attempt; quality
+    and Silver run linkage verified; both tables Delta. Earlier checks: 504 quality rows,
+    1000 documents, 999 records, 2499 versions, 5000 activities, one quarantined record.
+  - **Documentation:** `README.md` status, technology stack, medallion and
+    reconciliation status, owner-verified results, missing versus quarantined
+    counterparts, implementation decisions, first-demo progress, roadmap (T9 verified;
+    GitHub Actions run and merge pending) and closing paragraph. `docs/runbook.md`
+    section 8: status and labels, observed results, verification SQL, limitations and
+    troubleshooting.
+  - **Not verified live:** a blocked attempt, incremental reconciliation, concurrent
+    runs, the scale profile, Gold and end-to-end publication.
+
+- T8 merged through PR #13. `README.md`: status, technology stack, medallion and data
+  quality status, the new Cross-System Reconciliation section, repository structure,
+  test counts, first-demo progress and roadmap updated for T9 (implemented locally,
+  Databricks verification pending). `docs/runbook.md`: the scope lists T9, section 7
+  records the T8 merge, and 7.8 and 7.16 note that `04_reconcile` enforces the gate.
 
 - Recorded the owner's Databricks verification of T8 (Free Edition, serverless notebook
   compute, Serverless Starter SQL Warehouse, catalog `workspace`, reporting date
